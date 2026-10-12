@@ -473,10 +473,11 @@ def get_wan(run):
 def list_port_forwards(run):
     rows = _rows(run, '/ip firewall nat',
                  ['chain', 'action', 'protocol', 'dst-port', 'to-addresses', 'to-ports',
-                  'disabled', 'comment', 'in-interface', 'in-interface-list'],
+                  'disabled', 'comment', 'in-interface', 'in-interface-list', 'dynamic'],
                  'where chain=dstnat')
     for r in rows:
         r['disabled'] = _bool(r['disabled'])
+        r['dynamic'] = _bool(r['dynamic'])   # criadas por UPnP: o router gere-as sozinho
     return rows
 
 
@@ -495,9 +496,36 @@ def add_port_forward(run, name, protocol, ext_port, ip, int_port, lan):
 
 
 def _check_nat(run, rule_id):
-    rows = _rows(run, '/ip firewall nat', ['chain'], f'where .id={check_id(rule_id)}')
+    rows = _rows(run, '/ip firewall nat', ['chain', 'dynamic'], f'where .id={check_id(rule_id)}')
     if not rows or rows[0]['chain'] != 'dstnat':
         raise RouterError('Redirecionamento não encontrado.')
+    if _bool(rows[0]['dynamic']):
+        raise RouterError('Esta regra foi aberta por UPnP pelo próprio dispositivo e não se altera aqui.')
+
+
+def get_port_forward(run, rule_id):
+    _check_nat(run, rule_id)
+    return next(r for r in list_port_forwards(run) if r['.id'] == rule_id)
+
+
+def update_port_forward(run, rule_id, ext_port, ip, int_port, lan):
+    """Muda a porta/destino de um redirecionamento. As regras "forward" que
+    abriam a porta antiga para o mesmo IP (feitas à mão) passam para a nova,
+    senão a porta continuava fechada. Devolve a regra como estava antes."""
+    old = get_port_forward(run, rule_id)
+    ext_port = check_ports(ext_port)
+    int_port = check_ports(int_port or ext_port)
+    ip = check_lan_ip(ip, lan)
+    cmds = [f'/ip firewall nat set {rule_id} dst-port={ext_port} '
+            f'to-addresses={ip} to-ports={int_port}']
+    old_int = old['to-ports'] or old['dst-port']
+    for r in list_filter_rules(run):
+        if (r['chain'] == 'forward' and not r['dynamic'] and r['dst-port'] == old_int
+                and r['dst-address'] == old['to-addresses']
+                and r['protocol'] in ('', old['protocol'])):
+            cmds.append(f'/ip firewall filter set {r[".id"]} dst-port={int_port} dst-address={ip}')
+    write(run, *cmds)
+    return old
 
 
 def set_port_forward_enabled(run, rule_id, enabled):

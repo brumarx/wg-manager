@@ -1624,6 +1624,51 @@ def _gateway():
     return net.get('gateway', '')
 
 
+def _pi_ip():
+    """IP deste Pi na rede de casa (o que o router vê)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.connect((MIKROTIK_HOST, 9))
+        return s.getsockname()[0]
+
+
+def _ufw_spec(port, proto):
+    """'6000-6010' + 'tcp' -> '6000:6010/tcp'. O ufw só aceita intervalos com protocolo."""
+    port = port.replace('-', ':')
+    if proto in ('tcp', 'udp'):
+        return f'{port}/{proto}'
+    return None if ':' in port else port
+
+
+def _ufw(verb, port, proto, ip, name=''):
+    """Abre/fecha a porta na firewall do Pi quando o redirecionamento aponta
+    para ele — senão o router encaminha mas o ufw deita os pacotes fora.
+    Devolve uma nota para a mensagem, ou '' se não se aplica."""
+    if not port or ip != _pi_ip():
+        return ''
+    spec = _ufw_spec(port, proto)
+    if not spec:
+        return ''
+    if verb == 'allow':
+        cmd = ['ufw', 'allow', spec, 'comment', f'wg-manager: {name}'[:60]]
+    else:
+        cmd = ['ufw', 'delete', 'allow', spec]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return ''
+    if out.returncode != 0:
+        return f' (ufw: {(out.stdout + out.stderr).strip()[:120]})'
+    return f' Porta {spec} {"aberta" if verb == "allow" else "fechada"} também no ufw do Pi.'
+
+
+def _internet_port_open(port):
+    """Pergunta a um serviço externo (o mesmo que o Transmission usa) se a
+    porta TCP está acessível a partir da internet. True/False."""
+    import urllib.request
+    with urllib.request.urlopen(f'https://portcheck.transmissionbt.com/{int(port)}', timeout=15) as r:
+        return r.read().decode().strip() == '1'
+
+
 def _mk_action(action, f):
     """Executa uma alteração. Devolve (mensagem, detalhe para a auditoria)."""
     run, lan = mikrotik_run, LAN_NETWORK
@@ -1656,15 +1701,48 @@ def _mk_action(action, f):
     if action == 'pf_add':
         mkcfg.add_port_forward(run, f.get('name'), f.get('protocol'), f.get('ext_port'),
                                f.get('ip'), f.get('int_port'), lan)
-        return f'Porta {f.get("ext_port")} redirecionada para {f.get("ip")}.', \
-            f'{f.get("name")}: {f.get("protocol")} {f.get("ext_port")} -> {f.get("ip")}:{f.get("int_port") or f.get("ext_port")}'
+        int_port, ip = f.get('int_port') or f.get('ext_port'), f.get('ip', '').strip()
+        note = ''.join(_ufw('allow', int_port.strip(), p, ip, f.get('name'))
+                       for p in (['tcp', 'udp'] if f.get('protocol') == 'both' else [f.get('protocol')]))
+        return f'Porta {f.get("ext_port")} redirecionada para {ip}.{note}', \
+            f'{f.get("name")}: {f.get("protocol")} {f.get("ext_port")} -> {ip}:{int_port}'
+    if action == 'pf_edit':
+        old = mkcfg.update_port_forward(run, f.get('rule_id'), f.get('ext_port'), f.get('ip'),
+                                        f.get('int_port'), lan)
+        ext, ip = f.get('ext_port').strip(), f.get('ip').strip()
+        int_port = (f.get('int_port') or ext).strip()
+        old_int = old['to-ports'] or old['dst-port']
+        note = ''
+        if (old_int, old['to-addresses']) != (int_port, ip):
+            note = _ufw('delete', old_int, old['protocol'], old['to-addresses']) + \
+                _ufw('allow', int_port, old['protocol'], ip, old['comment'])
+        return f'Redirecionamento alterado: porta {ext} -> {ip}:{int_port}.{note}', \
+            f'{old["comment"]}: {old["dst-port"]} -> {old["to-addresses"]}:{old_int} passou a ' \
+            f'{ext} -> {ip}:{int_port}'
+    if action == 'pf_test':
+        r = mkcfg.get_port_forward(run, f.get('rule_id'))
+        port = (r['dst-port'] or '').split('-')[0]
+        if not port:
+            raise mkcfg.RouterError('Esta regra não tem porta externa definida.')
+        if r['protocol'] == 'udp':
+            raise mkcfg.RouterError('Só é possível testar portas TCP a partir da internet; '
+                                    'para UDP confia no teste da própria aplicação.')
+        if _internet_port_open(port):
+            return f'✅ A porta {port} está ABERTA a partir da internet.', port
+        hint = ''
+        if mkcfg.get_wan(run)['private']:
+            hint = ' Se a box da operadora não tiver o MikroTik em DMZ, a porta tem de ser redirecionada lá também.'
+        return (f'❌ A porta {port} está FECHADA a partir da internet. Confirma que a aplicação '
+                f'está ligada e a escutar nessa porta, e a firewall do dispositivo.{hint}'), port
     if action == 'pf_toggle':
         on = f.get('enable') == '1'
         mkcfg.set_port_forward_enabled(run, f.get('rule_id'), on)
         return ('Redirecionamento ativado.' if on else 'Redirecionamento desativado.'), f.get('rule_id')
     if action == 'pf_remove':
+        old = mkcfg.get_port_forward(run, f.get('rule_id'))
         mkcfg.remove_port_forward(run, f.get('rule_id'))
-        return 'Redirecionamento removido.', f.get('rule_id')
+        note = _ufw('delete', old['to-ports'] or old['dst-port'], old['protocol'], old['to-addresses'])
+        return f'Redirecionamento removido.{note}', f'{old["comment"]} ({old["dst-port"]})'
     if action == 'fw_toggle':
         on = f.get('enable') == '1'
         mkcfg.set_filter_enabled(run, f.get('rule_id'), on)

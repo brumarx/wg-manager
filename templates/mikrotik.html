@@ -207,9 +207,10 @@
 {% elif tab == 'portas' %}
 {% if wan.private %}
 <div class="alert">
-  <strong>Atenção:</strong> o MikroTik está atrás da box da operadora (a WAN dele é <code>{{ wan.address }}</code>,
-  um IP privado). Para uma porta funcionar a partir da internet tens também de a redirecionar na box para
-  <code>{{ wan.address }}</code> — ou pôr esse IP em DMZ na box.
+  O MikroTik está atrás da box da operadora (a WAN dele é <code>{{ wan.address }}</code>).
+  Se esse IP já está em DMZ na box, não precisas de fazer mais nada lá — as regras daqui chegam.
+  Caso contrário, cada porta tem de ser redirecionada também na box para <code>{{ wan.address }}</code>.
+  Usa <strong>Testar</strong> para confirmar.
 </div>
 {% endif %}
 
@@ -235,10 +236,18 @@
         {% if r.disabled %}<span class="badge badge-off">Desativada</span>{% else %}<span class="badge badge-ok">Ativa</span>{% endif %}
       </td>
       <td class="actions">
+        {% if r.dynamic %}
+        <span class="badge badge-neutral" title="Aberta pelo próprio dispositivo; fecha-se sozinha">UPnP</span>
+        {% else %}
+        {% if r.protocol != 'udp' and r['dst-port'] and not r.disabled %}
+        {{ action_form('pf_test', 'Testar', 'btn-sm', '', {'rule_id': r['.id']}) }}
+        {% endif %}
+        <button class="btn btn-sm" onclick="openPfEdit({{ r['.id']|tojson|forceescape }}, {{ (r.comment or r['dst-port'])|tojson|forceescape }}, {{ r['dst-port']|tojson|forceescape }}, {{ r['to-ports']|tojson|forceescape }}, {{ r['to-addresses']|tojson|forceescape }})">Editar</button>
         {{ action_form('pf_toggle', 'Ativar' if r.disabled else 'Desativar',
              'btn-sm btn-ok' if r.disabled else 'btn-sm btn-warn', '', {'rule_id': r['.id'], 'enable': '1' if r.disabled else '0'}) }}
         {{ action_form('pf_remove', 'Remover', 'btn-sm btn-danger',
              'Remover o redirecionamento ' ~ (r.comment or r['dst-port']) ~ '?', {'rule_id': r['.id']}) }}
+        {% endif %}
       </td>
     </tr>
     {% endfor %}
@@ -279,6 +288,30 @@
       <div class="modal-actions">
         <button type="button" class="btn" onclick="closeModal('modal-pf')">Cancelar</button>
         <button type="submit" class="btn btn-primary">Criar</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div id="modal-pf-edit" class="modal" style="display:none" onclick="if(event.target===this)this.style.display='none'">
+  <div class="modal-box">
+    <h3 id="pfe-title">Editar regra</h3>
+    <form method="post" action="{{ url_for('mikrotik_action') }}" class="mk-form">
+      {{ hidden('pf_edit') }}
+      <input type="hidden" name="rule_id" id="pfe-id">
+      <div class="mk-row">
+        <div class="field"><label for="pfe-ext">Porta externa</label><input id="pfe-ext" name="ext_port" required></div>
+        <div class="field"><label for="pfe-int">Porta interna</label><input id="pfe-int" name="int_port" placeholder="igual"></div>
+      </div>
+      <div class="field">
+        <label for="pfe-ip">Dispositivo (IP na rede de casa)</label>
+        <input id="pfe-ip" name="ip" list="lan-devices" required>
+      </div>
+      <p class="meta mk-p">As regras de firewall que abriam a porta antiga passam para a nova. Se o destino
+        for este Pi, a porta também é aberta no ufw.</p>
+      <div class="modal-actions">
+        <button type="button" class="btn" onclick="closeModal('modal-pf-edit')">Cancelar</button>
+        <button type="submit" class="btn btn-primary">Guardar</button>
       </div>
     </form>
   </div>
@@ -475,6 +508,15 @@ function openLease(id, ip, mac, name) {
   document.getElementById('lease-name').value = name;
   document.getElementById('lease-ip').value = ip;
   openModal('modal-lease');
+}
+
+function openPfEdit(id, name, ext, int, ip) {
+  document.getElementById('pfe-title').textContent = 'Editar regra — ' + name;
+  document.getElementById('pfe-id').value = id;
+  document.getElementById('pfe-ext').value = ext;
+  document.getElementById('pfe-int').value = int === ext ? '' : int;
+  document.getElementById('pfe-ip').value = ip;
+  openModal('modal-pf-edit');
 }
 
 function openSchedule(id, label, win, days) {
