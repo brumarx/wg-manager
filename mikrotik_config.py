@@ -1130,6 +1130,9 @@ SERVICE_DOMAINS = [
     ('xiaomi.com', 'Xiaomi'), ('mi.com', 'Xiaomi'), ('aliyuncs.com', 'Alibaba Cloud (empresa chinesa)'),
     ('hicloud.com', 'Huawei Cloud'), ('samsung.com', 'Samsung'), ('lge.com', 'LG'), ('lgtvsdp.com', 'LG TV'),
     ('alphonso.tv', 'Alphonso: regista o que vês na TV para publicidade'), ('accenture.com', 'Accenture'),
+    ('imoulife.com', 'Imou (câmaras, grupo Dahua, empresa chinesa)'), ('easy4ip.com', 'Imou/Dahua (nuvem das câmaras)'),
+    ('easy4ipcloud.com', 'Imou/Dahua (nuvem das câmaras)'), ('lechange.com', 'Imou/LeChange (grupo Dahua)'),
+    ('lechange.cn', 'Imou/LeChange (grupo Dahua)'), ('dahuasecurity.com', 'Dahua'),
     ('tiktokv.com', 'TikTok'), ('tiktokcdn.com', 'TikTok'), ('roblox.com', 'Roblox'),
     ('playstation.net', 'PlayStation'), ('steamserver.net', 'Steam'),
 ]
@@ -1141,6 +1144,7 @@ ORG_HINTS = [
     ('baidu', 'Baidu (empresa chinesa)', True), ('china', 'Operador chinês', True),
     ('tuya', 'Tuya (empresa chinesa)', True), ('xiaomi', 'Xiaomi (empresa chinesa)', True),
     ('bytedance', 'ByteDance/TikTok (empresa chinesa)', True),
+    ('huacheng', 'Imou (Hangzhou Huacheng, grupo Dahua, empresa chinesa)', True), ('dahua', 'Dahua (empresa chinesa)', True),
     ('amazon', 'Amazon AWS (servidores alugados por muitas empresas)', False), ('a100 row', 'Amazon AWS', False),
     ('google', 'Google', False), ('meta platforms', 'Meta (Facebook/Instagram/WhatsApp)', False),
     ('facebook', 'Meta (Facebook/Instagram/WhatsApp)', False), ('microsoft', 'Microsoft', False),
