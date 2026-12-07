@@ -1004,10 +1004,22 @@ UPLOAD_HEAVY = 50 << 20  # 50 MiB enviados nas ligações abertas
 
 
 def _dns_names(run):
+    """IP -> nome. Segue os CNAME para trás (api.binance.com -> xxx.cloudfront.net
+    -> IP fica "api.binance.com"), porque o nome original diz mais do que o da CDN."""
+    rows = _rows(run, '/ip dns cache', ['name', 'data', 'type'], 'where type="A" or type="CNAME"')
+    parent = {}
+    for r in rows:
+        if r['type'] == 'CNAME' and r['data'] and r['name']:
+            parent.setdefault(r['data'].rstrip('.').lower(), r['name'].lower())
     names = {}
-    for r in _rows(run, '/ip dns cache', ['name', 'data'], 'where type="A"'):
-        if r['data'] and r['name'] and r['data'] not in names:
-            names[r['data']] = r['name']
+    for r in rows:
+        if r['type'] != 'A' or not r['data'] or not r['name'] or r['data'] in names:
+            continue
+        n, seen = r['name'].lower(), set()
+        while n in parent and n not in seen:
+            seen.add(n)
+            n = parent[n]
+        names[r['data']] = n
     return names
 
 
@@ -1157,6 +1169,7 @@ SERVICE_DOMAINS = [
     ('imoulife.com', 'Imou (câmaras, grupo Dahua, empresa chinesa)'), ('easy4ip.com', 'Imou/Dahua (nuvem das câmaras)'),
     ('easy4ipcloud.com', 'Imou/Dahua (nuvem das câmaras)'), ('lechange.com', 'Imou/LeChange (grupo Dahua)'),
     ('lechange.cn', 'Imou/LeChange (grupo Dahua)'), ('dahuasecurity.com', 'Dahua'),
+    ('binance.com', 'Binance (corretora de cripto: bots Aria)'), ('binance.vision', 'Binance (dados históricos)'),
     ('tiktokv.com', 'TikTok'), ('tiktokcdn.com', 'TikTok'), ('roblox.com', 'Roblox'),
     ('playstation.net', 'PlayStation'), ('steamserver.net', 'Steam'),
 ]
