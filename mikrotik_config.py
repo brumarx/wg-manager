@@ -356,7 +356,7 @@ def get_dhcp(run):
     nets = _rows(run, '/ip dhcp-server network', ['address', 'gateway', 'dns-server'])
     leases = _rows(run, '/ip dhcp-server lease',
                    ['address', 'mac-address', 'host-name', 'status', 'dynamic',
-                    'disabled', 'comment', 'last-seen'])
+                    'disabled', 'comment', 'last-seen', 'class-id'])
     for l in leases:
         l['dynamic'] = _bool(l['dynamic'])
         l['disabled'] = _bool(l['disabled'])
@@ -1036,6 +1036,8 @@ def get_outbound(run, lan, router_ip='', server_ip=''):
         d = devs.setdefault(src, {
             'ip': src, 'name': lease.get('name', ''), 'mac': lease.get('mac-address', ''),
             'lease_id': lease.get('.id', ''), 'no_lease': lease.get('no_lease', not lease),
+            'os': os_hint(lease.get('class-id', ''), lease.get('host-name', '')),
+            'hostname': lease.get('host-name', ''),
             'conns': 0, 'up': 0, 'down': 0,
             'dests': {}, 'ports': {}, 'flags': [], 'dns': set(), 'odd': {}})
         up = _int(c['orig-bytes']) + _int(c['orig-fasttrack-bytes'])
@@ -1256,3 +1258,23 @@ def name_device(run, ip, mac, lease_id, name, lan, gateway):
         raise RouterError('Não sei o MAC deste aparelho; dá-lhe nome em Rede e DHCP.')
     add_static_lease(run, mac, ip, name, lan, gateway)
     return name
+
+
+
+def os_hint(class_id, hostname=''):
+    """Sistema do aparelho a partir do que ele diz ao pedir IP (DHCP vendor class)."""
+    c = (class_id or '').lower()
+    m = re.match(r'android-dhcp-(\d+)', c)
+    if m:
+        return f'Android {m.group(1)}'
+    if 'huawei:android' in c:
+        return 'Android (Huawei)'
+    if c.startswith('msft'):
+        return 'Windows (ou aparelho que se identifica como Windows)'
+    if c.startswith('udhcp'):
+        return 'Linux embebido (câmara, box ou aparelho inteligente)'
+    if c.startswith('dhcpcd'):
+        return 'Linux'
+    if hostname.lower().startswith(('iphone', 'ipad', 'macbook')):
+        return 'Apple'
+    return ''

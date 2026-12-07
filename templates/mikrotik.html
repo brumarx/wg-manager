@@ -538,6 +538,7 @@
     <span class="badge {{ lvl[d.level][0] }}">{{ lvl[d.level][1] }}</span>
     <strong>{{ d.name or '(sem nome)' }}</strong> <code class="meta">{{ d.ip }}</code>
     {% if d.vendor %}<span class="meta small">· {{ d.vendor }}{% if d.vendor_country %} ({{ d.vendor_country }}){% endif %}</span>{% endif %}
+    {% if d.os %}<span class="meta small">· {{ d.os }}</span>{% endif %}
     <span class="meta">· {{ d.conns }} ligações · {{ d.dest_count }} servidores · ↑ {{ d.up|filesizeformat }} ↓ {{ d.down|filesizeformat }}</span>
   </summary>
   {% if d.name != 'Este Pi (servidor)' %}
@@ -549,7 +550,7 @@
     <input name="name" value="{{ d.name }}" maxlength="60" required
            placeholder="{{ 'Que aparelho é? Ex.: Câmara da entrada' if not d.name else '' }}">
     <button class="btn btn-sm{{ ' btn-ok' if not d.name else '' }}">{{ 'Dar nome' if not d.name else 'Mudar nome' }}</button>
-    <span class="meta small">MAC {{ d.mac or '?' }}{% if d.random %} (aleatório){% endif %}</span>
+    <span class="meta small">MAC {{ d.mac or '?' }}{% if d.random %} (aleatório){% endif %}{% if d.hostname and d.hostname != d.name %} · nome que o aparelho diz ter: <code>{{ d.hostname }}</code>{% endif %}</span>
   </form>
   {% endif %}
   {% if d.summary %}<p class="meta" style="margin-top:10px">Fala sobretudo com: <strong style="color:var(--text)">{{ d.summary|join(' · ') }}</strong></p>{% endif %}

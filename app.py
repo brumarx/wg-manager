@@ -1886,7 +1886,8 @@ def sec_dashboard(outbound, events, exposure, autoban, banned, sec):
     unnamed = [d for d in outbound if not d['name'] and not d.get('random')]
     if unnamed:
         add(1, f'{len(unnamed)} aparelho(s) sem nome a falar com a internet',
-            ', '.join(f'{d["ip"]}' + (f' ({d["vendor"]})' if d.get('vendor') else '') for d in unnamed),
+            ', '.join(f'{d["ip"]}' + (f' ({", ".join(x for x in (d.get("vendor"), d.get("os")) if x)})'
+                                       if d.get('vendor') or d.get('os') else '') for d in unnamed),
             'Quando souberes o que são, dá-lhes um nome (fica guardado no router).',
             [d['ip'] for d in unnamed])
     nolease = [d for d in outbound if d.get('no_lease') and d['name'] != 'Este Pi (servidor)']
