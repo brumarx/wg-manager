@@ -1010,6 +1010,10 @@ def get_outbound(run, lan, router_ip='', server_ip=''):
                    'orig-bytes', 'repl-bytes', 'orig-fasttrack-bytes', 'repl-fasttrack-bytes'],
                   f'where src-address in {lan} and dstnat=no')
     leases = {l['address']: l for l in get_dhcp(run)['leases']}
+    for a in _rows(run, '/ip arp', ['address', 'mac-address', 'interface']):
+        if a['address'] not in leases and a['mac-address']:
+            leases[a['address']] = {'name': '', 'mac-address': a['mac-address'], '.id': '',
+                                    'no_lease': True}
     names = _dns_names(run)
     devs = {}
     for c in conns:
@@ -1022,7 +1026,8 @@ def get_outbound(run, lan, router_ip='', server_ip=''):
         lease = leases.get(src, {})
         d = devs.setdefault(src, {
             'ip': src, 'name': lease.get('name', ''), 'mac': lease.get('mac-address', ''),
-            'lease_id': lease.get('.id', ''), 'conns': 0, 'up': 0, 'down': 0,
+            'lease_id': lease.get('.id', ''), 'no_lease': lease.get('no_lease', not lease),
+            'conns': 0, 'up': 0, 'down': 0,
             'dests': {}, 'ports': {}, 'flags': [], 'dns': set(), 'odd': {}})
         up = _int(c['orig-bytes']) + _int(c['orig-fasttrack-bytes'])
         down = _int(c['repl-bytes']) + _int(c['repl-fasttrack-bytes'])
@@ -1208,3 +1213,12 @@ def scanner_label(ptr='', org=''):
         if key in text:
             return label
     return ''
+
+
+
+def mac_is_random(mac):
+    """MAC "administrado localmente" = aleatório (telemóveis com privacidade de Wi-Fi)."""
+    try:
+        return bool(int(mac.split(':')[0], 16) & 0x02)
+    except (ValueError, IndexError):
+        return False

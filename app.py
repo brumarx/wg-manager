@@ -243,6 +243,19 @@ def init_db():
             country TEXT NOT NULL DEFAULT '',
             ts TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS mac_vendor (
+            oui TEXT PRIMARY KEY,
+            company TEXT NOT NULL DEFAULT '',
+            country TEXT NOT NULL DEFAULT '',
+            ts TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS devices_seen (
+            mac TEXT PRIMARY KEY,
+            first_seen TEXT NOT NULL,
+            last_seen TEXT NOT NULL,
+            ip TEXT NOT NULL DEFAULT '',
+            name TEXT NOT NULL DEFAULT ''
+        );
         CREATE TABLE IF NOT EXISTS sec_logins (
             ts TEXT NOT NULL,
             user TEXT NOT NULL,
@@ -1531,6 +1544,7 @@ def sec_collect():
                                (l['time'], l['user'], l['ip'], l['via'], int(l['ok'])))
             if cur.rowcount and not l['ok']:
                 new_fails.append(l)
+        _track_devices(conn)
         cutoff = (datetime.now() - timedelta(days=SEC_KEEP_DAYS)).strftime('%Y-%m-%d')
         conn.execute('DELETE FROM sec_events WHERE ts < ?', (cutoff,))
         conn.execute('DELETE FROM sec_logins WHERE ts < ?', (cutoff,))
@@ -1576,6 +1590,10 @@ def sec_history(days, hide_noise):
         e['service'] = mkcfg.port_label(e['dport'])
     total = conn.execute(f'SELECT COUNT(*), COUNT(DISTINCT src), MIN(ts), MAX(ts) '
                          f'FROM sec_events {where}', a).fetchone()
+    day_ago = (datetime.now() - timedelta(days=1)).strftime('%Y-%m-%d %H:%M:%S')
+    by_port_all = [dict(r) for r in conn.execute(
+        'SELECT dport AS port, COUNT(*) AS count FROM sec_events WHERE ts >= ? GROUP BY dport',
+        (day_ago,))]
     fails = [dict(r) for r in conn.execute(
         'SELECT * FROM sec_logins WHERE ok=0 AND ts >= ? ORDER BY ts DESC LIMIT 20', (since,))]
     conn.close()
@@ -1587,7 +1605,8 @@ def sec_history(days, hide_noise):
     peak = max((d['n'] for d in daily), default=0)
     return {'events': events, 'by_ip': by_ip, 'by_port': by_port, 'daily': daily,
             'peak': peak, 'total': total[0], 'total_ips': total[1],
-            'first': total[2] or '', 'last': total[3] or '', 'fails': fails}
+            'first': total[2] or '', 'last': total[3] or '', 'fails': fails,
+            'by_port_all': by_port_all}
 
 
 # Quem é o dono de um IP: DNS inverso + registo RDAP (rdap.org), em cache 30 dias.
@@ -1700,6 +1719,9 @@ def _describe_outbound(outbound):
             i = info.get(t['ip'], {})
             t.update(mkcfg.describe_dest(t['name'], i.get('ptr', ''), i.get('org', ''),
                                          i.get('country', ''), t['ports']))
+            if t['ip'] == PUBLIC_IP:
+                t['service'] = 'A própria casa (VPN/serviços do Pi pelo IP público)'
+                t['china'] = False
             t['ptr'] = i.get('ptr', '')
             t['pending'] = t['ip'] not in info
             if t['china']:
@@ -1708,6 +1730,7 @@ def _describe_outbound(outbound):
             d['flags'].append(('warn' if d['level'] == 0 else 'info',
                                'Envia dados para servidores de empresas chinesas: ' + ', '.join(sorted(china))))
             d['level'] = max(d['level'], 1)
+        d['random'] = mkcfg.mac_is_random(d['mac'])
         # resumo: para que serviços vai o tráfego deste aparelho
         services = []
         for t in d['top']:
@@ -1715,8 +1738,197 @@ def _describe_outbound(outbound):
             if label not in services:
                 services.append(label)
         d['summary'] = services[:5]
+    vendors = mac_vendors([d['mac'] for d in outbound])
+    for d in outbound:
+        v = vendors.get(d['mac'], {})
+        d['vendor'] = _short_company(v.get('company', ''))
+        d['vendor_country'] = v.get('country', '')
+        if d['random']:
+            d['vendor'] = 'MAC aleatório (telemóvel/tablet com privacidade de Wi-Fi)'
+        d['label'] = d['name'] or (f'{d["ip"]} ({d["vendor"]})' if d['vendor'] and not d['random'] else d['ip'])
     outbound.sort(key=lambda x: (-x['level'], -(x['up'] + x['down'])))
     return outbound
+
+
+def _track_devices(conn):
+    """Regista cada aparelho (por MAC) a primeira vez que aparece na rede. Na
+    primeira recolha de sempre todos ficam como 'já existentes' (first_seen='')."""
+    leases = mkcfg.get_dhcp(mikrotik_run)['leases']
+    now = datetime.now().isoformat(timespec='seconds')
+    baseline = conn.execute('SELECT COUNT(*) FROM devices_seen').fetchone()[0] == 0
+    for l in leases:
+        mac = (l.get('mac-address') or '').upper()
+        if not mac or l.get('status') != 'bound':
+            continue
+        cur = conn.execute('UPDATE devices_seen SET last_seen=?, ip=?, name=? WHERE mac=?',
+                           (now, l['address'], l['name'], mac))
+        if not cur.rowcount:
+            conn.execute('INSERT INTO devices_seen (mac, first_seen, last_seen, ip, name) '
+                         'VALUES (?, ?, ?, ?, ?)', (mac, '' if baseline else now, now,
+                                                    l['address'], l['name']))
+
+
+def new_devices(days=7):
+    since = (datetime.now() - timedelta(days=days)).isoformat()
+    conn = get_db()
+    rows = [dict(r) for r in conn.execute(
+        "SELECT * FROM devices_seen WHERE first_seen != '' AND first_seen >= ? "
+        "ORDER BY first_seen DESC", (since,))]
+    conn.close()
+    return rows
+
+
+def mac_vendors(macs):
+    """Fabricante da placa de rede pelos 6 primeiros dígitos do MAC (api.maclookup.app),
+    em cache. Só o prefixo do fabricante sai do Pi, nunca o MAC completo."""
+    import json
+    import urllib.request
+    ouis = {}
+    for mac in macs:
+        if mac and not mkcfg.mac_is_random(mac):
+            ouis[mac] = mac.replace(':', '').upper()[:6]
+    if not ouis:
+        return {}
+    conn = get_db()
+    known = {r['oui']: dict(r) for r in conn.execute(
+        f'SELECT * FROM mac_vendor WHERE oui IN ({",".join("?" * len(set(ouis.values())))})',
+        list(set(ouis.values())))}
+    for oui in sorted(set(ouis.values()) - set(known))[:15]:
+        company = country = ''
+        try:
+            req = urllib.request.Request(f'https://api.maclookup.app/v2/macs/{oui}',
+                                         headers={'User-Agent': 'wg-manager'})
+            with urllib.request.urlopen(req, timeout=5) as r:
+                d = json.load(r)
+            company, country = d.get('company') or '', d.get('country') or ''
+        except Exception:
+            continue
+        conn.execute('INSERT OR REPLACE INTO mac_vendor (oui, company, country, ts) VALUES (?, ?, ?, ?)',
+                     (oui, company[:120], country[:4], datetime.now().isoformat(timespec='seconds')))
+        known[oui] = {'company': company, 'country': country}
+        time.sleep(0.3)
+    conn.commit()
+    conn.close()
+    return {mac: known.get(oui, {}) for mac, oui in ouis.items()}
+
+
+def _short_company(name):
+    name = re.sub(r'(?i)[,.]?\s*(co\.?,?\s*ltd\.?|inc\.?|corporation|corp\.?|limited|ltd\.?|gmbh|s\.?a\.?|llc|technologies|technology|electronics)\b.*$', '', name or '')
+    return name.strip(' ,.') or (name or '')
+
+
+def _listening(port):
+    """True se algum programa deste Pi está à escuta na porta TCP (lê /proc, sem root)."""
+    hexport = f':{port:04X}'
+    for path in ('/proc/net/tcp', '/proc/net/tcp6'):
+        try:
+            with open(path) as f:
+                for line in f.readlines()[1:]:
+                    parts = line.split()
+                    if parts[1].endswith(hexport) and parts[3] == '0A':
+                        return True
+        except OSError:
+            pass
+    return False
+
+
+def sec_dashboard(outbound, events, exposure, autoban, banned, sec):
+    """Junta tudo num resumo: estado geral, achados por gravidade, gráficos."""
+    findings = []   # (nível 0-3, título, detalhe, ação)
+
+    def add(level, title, detail='', action=''):
+        findings.append({'level': level, 'title': title, 'detail': detail, 'action': action})
+
+    if events['fails']:
+        f = events['fails'][0]
+        add(3, f'{len(events["fails"])} login(s) falhado(s) no router',
+            f'O último: utilizador "{f["user"]}" de {f["ip"]} ({f["ts"]}).',
+            'Se não foste tu, muda as senhas do router já.')
+    for d in outbound:
+        if d['level'] >= 2:
+            add(3, f'{d["label"]}: comportamento suspeito',
+                '; '.join(t for k, t in d['flags'] if k == 'danger'),
+                'Corta-lhe a internet e verifica o aparelho.')
+    for f in exposure['upnp']:
+        add(2, f'Porta {f["dst-port"]} aberta por UPnP para {f["to-addresses"]}',
+            'Um aparelho de casa abriu esta porta à internet sozinho.',
+            'Se não reconheces, desliga o UPnP.')
+    if not sec['enabled']:
+        add(2, 'O registo de tentativas está desligado', 'Assim não vês quem tenta entrar.', 'Liga-o abaixo.')
+    if not autoban['enabled']:
+        add(1, 'O bloqueio automático de scanners está desligado',
+            'Quem procura SSH/WinBox/ambiente remoto pode continuar a tentar.', 'Liga-o abaixo (recomendado).')
+    for d in outbound:
+        china = [t for k, t in d['flags'] if 'empresas chinesas' in t]
+        if china and d['level'] < 2:
+            add(1, f'{d["label"]} envia dados para a China',
+                china[0].split(': ', 1)[-1] + (f' — fabricante: {d["vendor"]}' if d.get('vendor') else ''),
+                'Normal em câmaras/aparelhos baratos com app. Se só o usas em casa, podes cortar-lhe a internet.')
+        for k, t in d['flags']:
+            if t.startswith('Rastreio'):
+                add(1, f'{d["label"]}: rastreio', t, 'Desliga nas definições de privacidade do aparelho.')
+            if t.startswith('Envia muito mais'):
+                add(2, f'{d["label"]} envia muito mais do que recebe', t, 'Vê com quem fala abaixo.')
+    for n in new_devices():
+        add(1, f'Aparelho novo na rede: {n["name"] or n["ip"]}',
+            f'Apareceu pela primeira vez a {n["first_seen"][:16].replace("T", " ")} (MAC {n["mac"]}).',
+            'Se não o reconheces, corta-lhe a internet em MikroTik → Controlo.')
+    unnamed = [d for d in outbound if not d['name'] and not d.get('random')]
+    if unnamed:
+        add(1, f'{len(unnamed)} aparelho(s) sem nome a falar com a internet',
+            ', '.join(f'{d["ip"]}' + (f' ({d["vendor"]})' if d.get('vendor') else '') for d in unnamed),
+            'Dá-lhes um nome em MikroTik → Rede e DHCP para os reconheceres.')
+    nolease = [d for d in outbound if d.get('no_lease') and d['name'] != 'Este Pi (servidor)']
+    if nolease:
+        add(0, f'{len(nolease)} aparelho(s) com IP fixo, fora do DHCP',
+            ', '.join(d['ip'] for d in nolease), 'Não é problema; só não aparecem na lista do DHCP.')
+    torrent = sum(p['count'] for p in events['by_port_all'] if str(p['port']) in ('51413',))
+    if _listening(51413):
+        add(2, 'O Transmission voltou à porta 51413',
+            f'O Pi está a escutar na 51413, mas o router só abre a 63294 ({torrent} tentativas bloqueadas em 24 h). '
+            'Os torrents ficam sem ligações de entrada.',
+            'Pôr peer-port = 63294 nas definições do Transmission (stop, editar, start).')
+    elif torrent > 200:
+        add(0, f'{torrent} tentativas na porta 51413 nas últimas 24 h',
+            'Outros clientes de BitTorrent ainda têm a porta antiga do teu Transmission; o Pi já não a usa.',
+            'Nada a fazer: vai diminuindo sozinho.')
+    dns = [d['label'] for d in outbound if d['dns'] and d['name'] != 'Este Pi (servidor)']
+    if dns:
+        add(0, 'Aparelhos que usam DNS próprio', ', '.join(dns),
+            'Normal em Android/TVs; só significa que o router não vê os nomes que procuram.')
+    findings.sort(key=lambda f: -f['level'])
+    worst = max((f['level'] for f in findings), default=0)
+    status = {3: ('danger', '🔴 Há coisas que precisam de atenção já'),
+              2: ('warn', '🟠 Nada grave, mas há coisas a rever'),
+              1: ('ok', '🟢 Tudo bem — algumas sugestões'),
+              0: ('ok', '🟢 Tudo bem')}[worst]
+
+    # Gráficos: para onde vai o tráfego (sem o Pi, que domina com torrents) e quem envia mais.
+    by_company = {}
+    for d in outbound:
+        if d['name'] == 'Este Pi (servidor)':
+            continue
+        for t in d['top']:
+            key = t['service'] or _short_company(t['who'].split(' · ')[0]) or 'Desconhecido'
+            key = re.sub(r'\s*\(.*\)$', '', key)
+            by_company[key] = by_company.get(key, 0) + t['up'] + t['down']
+    total = sum(by_company.values()) or 1
+    top = sorted(by_company.items(), key=lambda x: -x[1])
+    slices, acc = [], 0.0
+    colors = ['#6366f1', '#22c55e', '#f59e0b', '#ef4444', '#06b6d4', '#a855f7', '#64748b']
+    rest = sum(v for _, v in top[6:])
+    for i, (k, v) in enumerate(top[:6] + ([('Outros', rest)] if rest else [])):
+        pct = v / total * 100
+        slices.append({'label': k, 'bytes': v, 'pct': pct, 'color': colors[i % len(colors)],
+                       'start': acc, 'end': acc + pct})
+        acc += pct
+    senders = sorted((d for d in outbound if d['name'] != 'Este Pi (servidor)'),
+                     key=lambda d: -d['up'])[:8]
+    max_up = max((d['up'] for d in senders), default=0) or 1
+    return {'findings': findings, 'status': status, 'slices': slices, 'traffic_total': total,
+            'senders': [{'label': d['label'], 'up': d['up'], 'down': d['down'],
+                         'pct': d['up'] / max_up * 100, 'level': d['level']} for d in senders],
+            'devices': len(outbound), 'blocked': len(banned)}
 
 
 def sec_collect_loop():
@@ -2113,6 +2325,8 @@ def mikrotik_page():
             data['incoming'] = mkcfg.get_incoming_connections(run, wan['address'])
             data['exposure'] = mkcfg.get_exposure(run)
             data['banned'] = mkcfg.list_banned(run)
+            data['dash'] = sec_dashboard(data['outbound'], data['events'], data['exposure'],
+                                         data['autoban'], data['banned'], data['sec'])
             data['peer_names'] = _peer_names_by_endpoint()
     except Exception as exc:
         error = f'Não consegui ler a configuração do MikroTik: {exc}'

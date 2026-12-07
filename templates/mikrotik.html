@@ -451,6 +451,58 @@
     {{ '☑' if hide_noise else '☐' }} Esconder BitTorrent e multicast</a>
 </div>
 
+{# ---- Painel inteligente ---- #}
+<div class="net-card sec-status sec-status-{{ dash.status[0] }}">
+  <div class="sec-status-head">
+    <h3>{{ dash.status[1] }}</h3>
+    <span class="meta">{{ dash.devices }} aparelhos a falar com a internet · {{ ev.total }} tentativas de entrada em {{ days }} d · {{ dash.blocked }} IPs bloqueados</span>
+  </div>
+  {% if dash.findings %}
+  <ul class="sec-findings">
+    {% for f in dash.findings %}
+    <li class="sec-f sec-f{{ f.level }}">
+      <span class="sec-f-dot"></span>
+      <div><strong>{{ f.title }}</strong>
+        {% if f.detail %}<div class="small">{{ f.detail }}</div>{% endif %}
+        {% if f.action %}<div class="small meta">👉 {{ f.action }}</div>{% endif %}</div>
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}<p class="meta">Não encontrei nada fora do normal.</p>{% endif %}
+</div>
+
+<div class="mk-grid">
+  <div class="net-card">
+    <h3>Para onde vai o tráfego agora</h3>
+    {% if dash.slices %}
+    {% set grad = [] %}
+    {% for sl in dash.slices %}{% set _ = grad.append(sl.color ~ ' ' ~ '%.2f'|format(sl.start) ~ '% ' ~ '%.2f'|format(sl.end) ~ '%') %}{% endfor %}
+    <div class="sec-donut-wrap">
+      <div class="sec-donut" style="background: conic-gradient({{ grad|join(', ') }});">
+        <div class="sec-donut-hole"><span>{{ dash.traffic_total|filesizeformat }}</span><span class="meta small">ligações abertas</span></div>
+      </div>
+      <ul class="sec-legend">
+        {% for sl in dash.slices %}
+        <li><span class="sec-sw" style="background: {{ sl.color }}"></span>{{ sl.label }}
+          <span class="meta">{{ '%.0f'|format(sl.pct) }}% · {{ sl.bytes|filesizeformat }}</span></li>
+        {% endfor %}
+      </ul>
+    </div>
+    <p class="meta small" style="margin-top:8px">Sem contar o Pi (torrents/Plex dominariam o gráfico).</p>
+    {% else %}<p class="meta">Sem tráfego para mostrar.</p>{% endif %}
+  </div>
+  <div class="net-card">
+    <h3>Quem mais envia para a internet</h3>
+    {% for d in dash.senders %}
+    <div class="sec-hbar">
+      <div class="sec-hbar-label"><span>{{ d.label }}</span><span class="meta">↑ {{ d.up|filesizeformat }}</span></div>
+      <div class="sec-hbar-track"><div class="sec-hbar-fill{% if d.level == 2 %} danger{% elif d.level == 1 %} warn{% endif %}" style="width: {{ '%.1f'|format(d.pct) }}%"></div></div>
+    </div>
+    {% else %}<p class="meta">Nada a enviar.</p>{% endfor %}
+    <p class="meta small" style="margin-top:8px">Nas ligações abertas neste momento, sem o Pi. Laranja = com avisos.</p>
+  </div>
+</div>
+
 <div class="sysinfo-bar mk-info">
   <div class="sysinfo-card"><div class="sysinfo-label">Registo</div>
     <div class="sysinfo-value">{% if sec.enabled %}<span class="badge badge-ok">● Ligado</span>{% else %}<span class="badge badge-neutral">○ Desligado</span>{% endif %}</div></div>
@@ -564,6 +616,7 @@
   <summary>
     <span class="badge {{ lvl[d.level][0] }}">{{ lvl[d.level][1] }}</span>
     <strong>{{ d.name or '(sem nome)' }}</strong> <code class="meta">{{ d.ip }}</code>
+    {% if d.vendor %}<span class="meta small">· {{ d.vendor }}{% if d.vendor_country %} ({{ d.vendor_country }}){% endif %}</span>{% endif %}
     <span class="meta">· {{ d.conns }} ligações · {{ d.dest_count }} servidores · ↑ {{ d.up|filesizeformat }} ↓ {{ d.down|filesizeformat }}</span>
   </summary>
   {% if d.summary %}<p class="meta" style="margin-top:10px">Fala sobretudo com: <strong style="color:var(--text)">{{ d.summary|join(' · ') }}</strong></p>{% endif %}
@@ -808,6 +861,32 @@ tr.mk-disabled td { opacity: .5; }
 .sec-dev-warn { border-color: #78350f; }
 .sec-dests { margin-top: 10px; }
 tr.sec-odd td { color: var(--danger); }
+.sec-status { margin-bottom: 20px; border-width: 1px; }
+.sec-status-danger { border-color: var(--danger); background: linear-gradient(180deg, rgba(239,68,68,.08), transparent 60%), var(--surface); }
+.sec-status-warn { border-color: #78350f; background: linear-gradient(180deg, rgba(245,158,11,.08), transparent 60%), var(--surface); }
+.sec-status-ok { border-color: #166534; background: linear-gradient(180deg, rgba(34,197,94,.07), transparent 60%), var(--surface); }
+.sec-status-head { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; align-items: baseline; margin-bottom: 12px; }
+.sec-status-head h3 { font-size: 17px; margin: 0; }
+.sec-findings { list-style: none; display: flex; flex-direction: column; gap: 10px; }
+.sec-f { display: flex; gap: 10px; align-items: flex-start; line-height: 1.45; }
+.sec-f-dot { width: 10px; height: 10px; border-radius: 50%; margin-top: 5px; flex: none; background: var(--muted); }
+.sec-f3 .sec-f-dot { background: var(--danger); box-shadow: 0 0 0 3px rgba(239,68,68,.25); }
+.sec-f2 .sec-f-dot { background: var(--warn); }
+.sec-f1 .sec-f-dot { background: var(--primary); }
+.sec-donut-wrap { display: flex; gap: 18px; align-items: center; flex-wrap: wrap; }
+.sec-donut { width: 150px; height: 150px; border-radius: 50%; position: relative; flex: none; }
+.sec-donut-hole { position: absolute; inset: 26px; border-radius: 50%; background: var(--surface);
+  display: flex; flex-direction: column; align-items: center; justify-content: center; font-weight: 600; }
+.sec-legend { list-style: none; display: flex; flex-direction: column; gap: 6px; font-size: 13px; flex: 1; min-width: 160px; }
+.sec-legend li { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.sec-sw { width: 10px; height: 10px; border-radius: 3px; flex: none; }
+.sec-hbar { margin-bottom: 10px; }
+.sec-hbar-label { display: flex; justify-content: space-between; gap: 8px; font-size: 13px; margin-bottom: 4px; }
+.sec-hbar-label span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sec-hbar-track { height: 8px; background: var(--bg); border-radius: 4px; overflow: hidden; }
+.sec-hbar-fill { height: 100%; background: var(--primary); border-radius: 4px; }
+.sec-hbar-fill.warn { background: var(--warn); }
+.sec-hbar-fill.danger { background: var(--danger); }
 .sec-look { color: var(--primary); font-size: 11px; text-decoration: none; }
 .sec-look:hover { text-decoration: underline; }
 .mk-day input:checked + span { background: var(--primary); border-color: var(--primary); color: #fff; }
