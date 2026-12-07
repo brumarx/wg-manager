@@ -440,37 +440,85 @@
 {# ======================= SEGURANÇA ======================= #}
 {% elif tab == 'seguranca' %}
 {% set ev = events %}
-<div class="sysinfo-bar mk-info">
-  <div class="sysinfo-card"><div class="sysinfo-label">Registo de tentativas</div>
-    <div class="sysinfo-value">{% if sec.enabled %}<span class="badge badge-ok">● Ligado</span>{% else %}<span class="badge badge-neutral">○ Desligado</span>{% endif %}</div></div>
-  <div class="sysinfo-card"><div class="sysinfo-label">Tentativas bloqueadas</div>
-    <div class="sysinfo-value">{{ ev.events|length }}</div></div>
-  <div class="sysinfo-card"><div class="sysinfo-label">IPs diferentes</div>
-    <div class="sysinfo-value">{{ ev.by_ip|length }}</div></div>
-  <div class="sysinfo-card"><div class="sysinfo-label">Porta mais visada</div>
-    <div class="sysinfo-value">{% if ev.by_port %}{{ ev.by_port[0].port or ev.by_port[0].proto }}{% if ev.by_port[0].service %} <span class="small meta">{{ ev.by_port[0].service }}</span>{% endif %}{% else %}—{% endif %}</div></div>
-  <div class="sysinfo-card"><div class="sysinfo-label">Ligações de fora agora</div>
-    <div class="sysinfo-value">{{ incoming|length }}</div></div>
+<div class="sec-toolbar">
+  <div class="sec-seg">
+    {% for d, label in [(1, 'Hoje'), (7, '7 dias'), (30, '30 dias')] %}
+    <a href="{{ url_for('mikrotik_page', tab='seguranca', dias=d, ruido='1' if not hide_noise else None) }}"
+       class="mk-tab{% if days == d %} active{% endif %}">{{ label }}</a>
+    {% endfor %}
+  </div>
+  <a href="{{ url_for('mikrotik_page', tab='seguranca', dias=days, ruido=None if not hide_noise else '1') }}" class="mk-tab">
+    {{ '☑' if hide_noise else '☐' }} Esconder BitTorrent e multicast</a>
 </div>
+
+<div class="sysinfo-bar mk-info">
+  <div class="sysinfo-card"><div class="sysinfo-label">Registo</div>
+    <div class="sysinfo-value">{% if sec.enabled %}<span class="badge badge-ok">● Ligado</span>{% else %}<span class="badge badge-neutral">○ Desligado</span>{% endif %}</div></div>
+  <div class="sysinfo-card"><div class="sysinfo-label">Bloqueio automático</div>
+    <div class="sysinfo-value">{% if autoban.enabled %}<span class="badge badge-ok">● Ligado</span>{% else %}<span class="badge badge-neutral">○ Desligado</span>{% endif %}</div></div>
+  <div class="sysinfo-card"><div class="sysinfo-label">Tentativas ({{ days }} d)</div>
+    <div class="sysinfo-value">{{ ev.total }}</div></div>
+  <div class="sysinfo-card"><div class="sysinfo-label">IPs diferentes</div>
+    <div class="sysinfo-value">{{ ev.total_ips }}</div></div>
+  <div class="sysinfo-card"><div class="sysinfo-label">Logins falhados</div>
+    <div class="sysinfo-value">{% if ev.fails %}<span style="color:var(--danger)">{{ ev.fails|length }}</span>{% else %}0{% endif %}</div></div>
+  <div class="sysinfo-card"><div class="sysinfo-label">IPs bloqueados</div>
+    <div class="sysinfo-value">{{ banned|length }}</div></div>
+</div>
+
+{% if ev.fails %}
+<div class="alert alert-error">
+  <strong>Logins falhados no router:</strong>
+  {% for f in ev.fails[:5] %}<br>{{ f.ts }} — utilizador <code>{{ f.user }}</code> de <code>{{ f.ip }}</code> via {{ f.via }}{% endfor %}
+</div>
+{% endif %}
+
+{# ---- Gráfico por dia ---- #}
+{% if days > 1 %}
+<div class="net-card sec-chart-card">
+  <h3>Tentativas por dia</h3>
+  <div class="sec-chart">
+    {% for d in ev.daily %}
+    <div class="sec-bar" title="{{ d.day }}: {{ d.n }} tentativas de {{ d.ips }} IPs">
+      <div class="sec-bar-fill" style="height: {{ (d.n / ev.peak * 100) if ev.peak else 0 }}%"></div>
+      <span class="sec-bar-label">{{ d.day[8:10] }}</span>
+    </div>
+    {% endfor %}
+  </div>
+  <p class="meta">Histórico guardado no Pi ({{ 30 }} dias), recolhido do router a cada 5 minutos.
+    {% if ev.first %}Dados desde {{ ev.first }}.{% endif %}</p>
+</div>
+{% endif %}
 
 <div class="mk-grid">
   <div class="net-card">
     <h3>Registo de tentativas</h3>
     <p class="meta mk-p">
-      O router já bloqueia tudo o que vem da internet e não foi pedido. Com o registo ligado, cada tentativa
-      bloqueada fica guardada aqui: de que IP veio e que porta tentou. Guarda as últimas 1500 (no máximo
-      1 por minuto de cada IP depois das primeiras 5, para caberem muitos IPs diferentes). Só regista, não muda o que é bloqueado.
+      O router já bloqueia tudo o que vem da internet sem ser pedido. Com o registo ligado, cada tentativa
+      bloqueada fica registada: IP de origem e porta. No máximo 1 por minuto de cada IP depois das primeiras 5.
+      Só regista, não muda o que é bloqueado.
     </p>
     {% if wan.private %}
     <p class="meta mk-p">⚠️ O MikroTik está atrás da box da operadora (WAN {{ wan.address }}). Só chega cá o que a
-      box deixa passar (redirecionamentos ou DMZ). O que a box já bloqueou não aparece aqui.</p>
+      box deixa passar (DMZ ou redirecionamentos).</p>
     {% endif %}
-    {% if sec.enabled %}
-      {{ action_form('sec_log_off', 'Desligar registo', 'btn-sm btn-warn') }}
+    {% if sec.enabled %}{{ action_form('sec_log_off', 'Desligar registo', 'btn-sm btn-warn') }}
+    {% else %}{{ action_form('sec_log_on', 'Ligar registo', 'btn-sm btn-ok') }}{% endif %}
+  </div>
+
+  <div class="net-card">
+    <h3>Bloqueio automático de scanners</h3>
+    <p class="meta mk-p">
+      Ninguém de fora tem razão para tentar estas portas ({{ autoban_ports|join(', ') }}: SSH, Telnet, WinBox,
+      ambiente remoto, bases de dados…). Quem tentar fica bloqueado <strong>1 dia</strong> por completo, incluindo
+      as outras portas. As portas que tens redirecionadas ficam de fora automaticamente.
+    </p>
+    {% if autoban.enabled %}
+      <p class="meta mk-p">A vigiar: {{ autoban.ports }} · {{ autoban.packets }} pacotes apanhados.</p>
+      {{ action_form('autoban_off', 'Desligar bloqueio automático', 'btn-sm btn-warn') }}
     {% else %}
-      {{ action_form('sec_log_on', 'Ligar registo', 'btn-sm btn-ok') }}
+      {{ action_form('autoban_on', 'Ligar bloqueio automático', 'btn-sm btn-ok') }}
     {% endif %}
-    {% if ev.first %}<p class="meta" style="margin-top:10px">Período registado: {{ ev.first }} → {{ ev.last }}</p>{% endif %}
   </div>
 
   <div class="net-card">
@@ -491,47 +539,99 @@
         <span class="meta">— a firewall bloqueia-o na mesma vindo da internet</span></li>
       {% endfor %}
     </ul>
-    <p class="meta mk-p" style="margin-top:10px">
-      UPnP: <strong>{{ 'ligado' if exposure.upnp_on else 'desligado' }}</strong>.
-      {% if exposure.upnp_on %}Qualquer aparelho de casa pode abrir portas sozinho; se não usas consolas/jogos online, desligar é mais seguro (WinBox → IP → UPnP).{% endif %}
+    <p class="meta mk-p" style="margin-top:12px">
+      <strong>UPnP {{ 'ligado' if exposure.upnp_on else 'desligado' }}.</strong>
+      {% if exposure.upnp_on %}Com ele, qualquer aparelho de casa pode abrir portas sozinho. Só faz falta para consolas e jogos online
+      (ex.: PS5).{% endif %}
     </p>
+    {% if exposure.upnp_on %}
+      {{ action_form('upnp', 'Desligar UPnP', 'btn-sm btn-warn', 'Desligar o UPnP? Jogos online na consola podem ficar com NAT restrito.', {'enable': '0'}) }}
+    {% else %}
+      {{ action_form('upnp', 'Ligar UPnP', 'btn-sm', '', {'enable': '1'}) }}
+    {% endif %}
   </div>
 </div>
+
+{# ---- O que sai da rede ---- #}
+<div class="page-header mk-subheader"><div>
+  <h3>O que sai da rede: aparelhos de casa a falar com a internet</h3>
+  <p class="meta">Ligações abertas agora. Os aparelhos com sinais de alerta aparecem primeiro. Os nomes dos servidores
+    vêm da cache de DNS do router (aparelhos que usam DNS próprio só mostram o IP).</p>
+</div></div>
+{% set lvl = {2: ('badge-danger', 'Suspeito'), 1: ('badge-warn', 'Atenção'), 0: ('badge-neutral', 'Normal')} %}
+{% for d in outbound %}
+<details class="net-card sec-dev{% if d.level == 2 %} sec-dev-danger{% elif d.level == 1 %} sec-dev-warn{% endif %}"{% if d.level == 2 %} open{% endif %}>
+  <summary>
+    <span class="badge {{ lvl[d.level][0] }}">{{ lvl[d.level][1] }}</span>
+    <strong>{{ d.name or '(sem nome)' }}</strong> <code class="meta">{{ d.ip }}</code>
+    <span class="meta">· {{ d.conns }} ligações · {{ d.dest_count }} servidores · ↑ {{ d.up|filesizeformat }} ↓ {{ d.down|filesizeformat }}</span>
+  </summary>
+  {% if d.flags %}
+  <ul class="sec-list" style="margin:10px 0">
+    {% for kind, text in d.flags %}
+    <li><span class="badge {{ 'badge-danger' if kind == 'danger' else 'badge-warn' if kind == 'warn' else 'badge-neutral' }}">{{ {'danger': 'Alerta', 'warn': 'Atenção', 'info': 'Info'}[kind] }}</span> {{ text }}</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  <table class="table-cards sec-dests">
+    <thead><tr><th>Servidor</th><th>Porta</th><th>Enviado</th><th>Recebido</th></tr></thead>
+    <tbody>
+    {% for t in d.top %}
+    <tr{% if t.ports|select('in', d.odd_ports)|list %} class="sec-odd"{% endif %}>
+      <td class="card-title">{% if t.name %}{{ t.name }} <span class="meta small">{{ t.ip }}</span>{% else %}<code>{{ t.ip }}</code>{% endif %}</td>
+      <td data-label="Porta">{{ t.proto }} {{ t.ports|join(', ') }}</td>
+      <td data-label="Enviado">{{ t.up|filesizeformat }}</td>
+      <td data-label="Recebido">{{ t.down|filesizeformat }}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% if d.lease_id and d.level %}
+  <div style="margin-top:10px">
+    {{ action_form('block', 'Cortar internet a este aparelho', 'btn-sm btn-danger',
+         'Cortar a internet a ' ~ (d.name or d.ip) ~ '? Podes devolvê-la em MikroTik → Controlo.',
+         {'lease_id': d.lease_id, 'label': d.name or d.ip}) }}
+  </div>
+  {% endif %}
+</details>
+{% else %}
+<div class="empty"><p>Nenhum aparelho com ligações abertas para a internet.</p></div>
+{% endfor %}
 
 {# ---- Quem mais tenta ---- #}
 <div class="page-header mk-subheader"><div>
   <h3>Quem mais tenta entrar</h3>
-  <p class="meta">IPs da internet com tentativas bloqueadas. "Bloquear" faz o router ignorar tudo o que venha desse IP.</p>
+  <p class="meta">IPs da internet com tentativas bloqueadas nos últimos {{ days }} dia(s). "Bloquear 7 dias" faz o router ignorar
+    tudo o que venha desse IP.</p>
 </div></div>
 {% if ev.by_ip %}
 <table class="table-cards">
   <thead><tr><th>IP</th><th>Tentativas</th><th>Portas tentadas</th><th>Primeira</th><th>Última</th><th></th></tr></thead>
   <tbody>
-  {% for s in ev.by_ip[:30] %}
+  {% for s in ev.by_ip %}
   <tr>
     <td class="card-title"><code>{{ s.ip }}</code></td>
     <td data-label="Tentativas">{{ s.count }}</td>
     <td data-label="Portas"><span class="small">{% for p in s.ports[:8] %}{{ p }}{% if not loop.last %}, {% endif %}{% endfor %}{% if s.ports|length > 8 %} (+{{ s.ports|length - 8 }}){% endif %}</span></td>
     <td data-label="Primeira"><span class="small">{{ s.first }}</span></td>
     <td data-label="Última"><span class="small">{{ s.last }}</span></td>
-    <td class="actions">{{ action_form('ban', 'Bloquear', 'btn-sm btn-danger', 'Bloquear tudo o que venha de ' ~ s.ip ~ '?', {'ip': s.ip}) }}</td>
+    <td class="actions">{{ action_form('ban', 'Bloquear 7 dias', 'btn-sm btn-danger', 'Bloquear tudo o que venha de ' ~ s.ip ~ ' durante 7 dias?', {'ip': s.ip, 'timeout': '7d'}) }}</td>
   </tr>
   {% endfor %}
   </tbody>
 </table>
 {% else %}
-<div class="empty"><p>{% if sec.enabled %}Ainda nada registado. 👍{% else %}Liga o registo de tentativas para ver quem bate à porta.{% endif %}</p></div>
+<div class="empty"><p>{% if sec.enabled %}Nada registado neste período{% if hide_noise %} (sem contar BitTorrent){% endif %}. 👍{% else %}Liga o registo de tentativas para ver quem bate à porta.{% endif %}</p></div>
 {% endif %}
 
-{# ---- Portas visadas ---- #}
 {% if ev.by_port %}
 <div class="page-header mk-subheader"><div><h3>Portas mais visadas</h3>
   <p class="meta">O que andam a procurar. Ex.: 22 = SSH, 3389 = ambiente remoto do Windows, 8291 = WinBox.
-    51413/6881 = outros utilizadores de BitTorrent a tentar ligar-se a ti — normal se usas torrents, não é ataque.</p></div></div>
+    51413/6881 = outros utilizadores de BitTorrent, não é ataque.</p></div></div>
 <table class="table-cards">
   <thead><tr><th>Porta</th><th>Serviço</th><th>Tentativas</th><th>IPs diferentes</th></tr></thead>
   <tbody>
-  {% for p in ev.by_port[:15] %}
+  {% for p in ev.by_port %}
   <tr>
     <td class="card-title">{{ p.proto }} {{ p.port or '' }}</td>
     <td data-label="Serviço">{{ p.service or '—' }}</td>
@@ -565,21 +665,20 @@
 <div class="empty"><p>Nenhuma ligação vinda de fora neste momento.</p></div>
 {% endif %}
 
-{# ---- Últimas tentativas ---- #}
 {% if ev.events %}
 <div class="page-header mk-subheader"><div><h3>Últimas tentativas</h3>
-  <p class="meta">As mais recentes primeiro. Escreve um IP ou porta para filtrar.</p></div></div>
+  <p class="meta">As mais recentes primeiro (até 300). Escreve um IP ou uma porta para filtrar.</p></div></div>
 <div class="field" style="max-width:320px;margin-bottom:10px"><input type="search" id="sec-filter" placeholder="Filtrar (IP, porta, TCP…)"></div>
 <table class="table-cards" id="sec-events">
   <thead><tr><th>Hora</th><th>De</th><th>Para</th><th>Porta</th><th>Protocolo</th></tr></thead>
   <tbody>
-  {% for e in ev.events[:300] %}
+  {% for e in ev.events %}
   <tr>
     <td class="card-title"><span class="small">{{ e.time }}</span></td>
     <td data-label="De"><code>{{ e.src }}</code></td>
     <td data-label="Para">{{ 'o router' if e.target == 'router' else e.dst }}</td>
     <td data-label="Porta">{{ e.dport or '—' }}{% if e.service %} <span class="meta">{{ e.service }}</span>{% endif %}</td>
-    <td data-label="Protocolo">{{ e.proto }}{% if e.flags %} <span class="meta">{{ e.flags }}</span>{% endif %}</td>
+    <td data-label="Protocolo">{{ e.proto }}</td>
   </tr>
   {% endfor %}
   </tbody>
@@ -588,22 +687,26 @@
 
 {# ---- IPs bloqueados ---- #}
 <div class="page-header mk-subheader"><div><h3>IPs bloqueados</h3>
-  <p class="meta">O router ignora tudo o que venha destes IPs da internet.</p></div></div>
+  <p class="meta">O router ignora tudo o que venha destes IPs da internet. Os do bloqueio automático saem sozinhos ao fim de 1 dia.</p></div></div>
 <form method="post" action="{{ url_for('mikrotik_action') }}" class="mk-form sec-ban">
   {{ hidden('ban') }}
   <div class="field"><input name="ip" placeholder="IP a bloquear (ex.: 45.12.34.56)" required></div>
   <div class="field"><input name="note" placeholder="Nota (opcional)" maxlength="60"></div>
+  <div class="field"><select name="timeout">
+    {% for k, label in ban_timeouts.items() %}<option value="{{ k }}"{% if k == '7d' %} selected{% endif %}>{{ label }}</option>{% endfor %}
+  </select></div>
   <button class="btn btn-sm btn-danger">Bloquear</button>
 </form>
 {% if banned %}
 <table class="table-cards">
-  <thead><tr><th>IP</th><th>Nota</th><th>Desde</th><th></th></tr></thead>
+  <thead><tr><th>IP</th><th>Origem</th><th>Desde</th><th>Expira em</th><th></th></tr></thead>
   <tbody>
   {% for b in banned %}
   <tr>
     <td class="card-title"><code>{{ b.address }}</code></td>
-    <td data-label="Nota">{{ b.comment }}</td>
+    <td data-label="Origem">{% if b.auto %}<span class="badge badge-warn">Automático</span>{% else %}{{ b.comment }}{% endif %}</td>
     <td data-label="Desde"><span class="small">{{ b['creation-time'] }}</span></td>
+    <td data-label="Expira em"><span class="small">{{ b.timeout or 'nunca' }}</span></td>
     <td class="actions">{{ action_form('unban', 'Desbloquear', 'btn-sm', '', {'ip': b.address}) }}</td>
   </tr>
   {% endfor %}
@@ -615,7 +718,9 @@
 
 {# ---- Acessos ao router ---- #}
 <div class="page-header mk-subheader"><div><h3>Entradas no router</h3>
-  <p class="meta">Logins no MikroTik (SSH, WinBox, web) ainda guardados no registo do router, e de onde cada utilizador pode entrar.</p></div></div>
+  <p class="meta">Logins no MikroTik e de onde cada utilizador pode entrar.
+    {% if telegram %}Os logins falhados são avisados por Telegram.{% else %}Para receber avisos de logins falhados no Telegram,
+    define TELEGRAM_TOKEN e TELEGRAM_CHAT_ID no serviço do painel.{% endif %}</p></div></div>
 <div class="mk-grid">
   <div class="net-card">
     <h3>Utilizadores</h3>
@@ -672,7 +777,22 @@ tr.mk-disabled td { opacity: .5; }
 }
 .sec-list { list-style: none; display: flex; flex-direction: column; gap: 8px; line-height: 1.5; }
 .sec-ban { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
-.sec-ban .field { margin: 0; min-width: 200px; }
+.sec-ban .field { margin: 0; min-width: 160px; }
+.badge-warn { background: #451a03; color: var(--warn); }
+.sec-toolbar { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }
+.sec-seg { display: flex; gap: 6px; }
+.sec-chart-card { margin-bottom: 20px; }
+.sec-chart { display: flex; align-items: flex-end; gap: 3px; height: 120px; margin: 8px 0 10px; }
+.sec-bar { flex: 1; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; min-width: 6px; }
+.sec-bar-fill { width: 100%; background: var(--primary); border-radius: 3px 3px 0 0; min-height: 1px; }
+.sec-bar:hover .sec-bar-fill { background: var(--primary-hover); }
+.sec-bar-label { font-size: 10px; color: var(--muted); margin-top: 4px; }
+.sec-dev { margin-bottom: 10px; }
+.sec-dev summary { cursor: pointer; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.sec-dev-danger { border-color: var(--danger); }
+.sec-dev-warn { border-color: #78350f; }
+.sec-dests { margin-top: 10px; }
+tr.sec-odd td { color: var(--danger); }
 .mk-day input:checked + span { background: var(--primary); border-color: var(--primary); color: #fff; }
 .page-header .meta a { color: var(--primary); }
 @media (max-width: 700px) {

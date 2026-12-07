@@ -863,31 +863,103 @@ def get_exposure(run):
     upnp = [r for r in list_port_forwards(run) if r['dynamic']]
     forwards = [r for r in list_port_forwards(run) if not r['dynamic'] and not r['disabled']]
     users = _rows(run, '/user', ['name', 'group', 'address', 'last-logged-in'])
+    return {'services': svc, 'upnp_on': upnp_on, 'upnp': upnp, 'forwards': forwards,
+            'users': users, 'logins': list(reversed(get_exposure_logins(run)))[:30]}
+
+
+def get_exposure_logins(run):
+    """Logins (bons e falhados) ainda no log do router, do mais antigo ao mais recente."""
     logins = []
     for r in _rows(run, '/log', ['time', 'message'],
                    'where message~"logged in|login failure"'):
         m = re.search(r'user (\S+) (?:logged in )?from (\S+) via (\S+)', r['message'])
+        if not m:
+            continue
         logins.append({'time': r['time'], 'ok': 'failure' not in r['message'],
-                       'user': m.group(1) if m else '', 'ip': m.group(2) if m else '',
-                       'via': m.group(3) if m else '', 'message': r['message']})
-    return {'services': svc, 'upnp_on': upnp_on, 'upnp': upnp, 'forwards': forwards,
-            'users': users, 'logins': list(reversed(logins))[:30]}
+                       'user': m.group(1), 'ip': m.group(2), 'via': m.group(3),
+                       'message': r['message']})
+    return logins
+
+
+BAN_TIMEOUTS = {'1h': '1 hora', '1d': '1 dia', '7d': '7 dias', '': 'Para sempre'}
+AUTOBAN_RULE = 'wgm: bloqueio automatico de scanners'
+AUTOBAN_TIMEOUT = '1d'
+# Portas que ninguém de fora tem razão para tentar (o router não as abre à internet).
+AUTOBAN_PORTS = [21, 22, 23, 25, 445, 1433, 3306, 3389, 5900, 8291, 8728, 8729]
+NOISE_PORTS = {51413} | set(range(6881, 6890))   # BitTorrent: não é ataque
+NOISE_PROTOS = {'IGMP'}                          # multicast da operadora
 
 
 def list_banned(run):
-    return _rows(run, '/ip firewall address-list', ['address', 'comment', 'creation-time'],
+    rows = _rows(run, '/ip firewall address-list',
+                 ['address', 'comment', 'creation-time', 'timeout', 'dynamic'],
                  f'where list={BAN_LIST}')
+    for r in rows:
+        r['dynamic'] = _bool(r['dynamic'])
+        r['auto'] = r['dynamic'] and not r['comment']
+    return rows
 
 
-def ban_ip(run, ip, note=''):
-    ip = check_public_ip(ip)
-    note = check_text(note, 'Nota') if note else ''
+def _forwarded_ports(run):
+    ports = set()
+    for f in list_port_forwards(run):
+        if f['disabled']:
+            continue
+        for part in (f['dst-port'] or '').split(','):
+            a, _, b = part.partition('-')
+            if a.isdigit():
+                ports.update(range(int(a), int(b or a) + 1))
+    return ports
+
+
+def _ensure_ban_rule(run):
     if not _count(run, '/ip firewall raw', f'comment="{BAN_RULE}"'):
         write(run, f'/ip firewall raw add chain=prerouting action=drop in-interface-list=WAN '
                    f'src-address-list={BAN_LIST} comment="{BAN_RULE}"')
-    if _count(run, '/ip firewall address-list', f'list={BAN_LIST} and address={ip}'):
-        return ip
-    write(run, f'/ip firewall address-list add list={BAN_LIST} address={ip} '
+
+
+def get_autoban(run):
+    rules = _rows(run, '/ip firewall raw', ['disabled', 'dst-port', 'packets'],
+                  f'where comment="{AUTOBAN_RULE}"')
+    on = bool(rules) and not _bool(rules[0]['disabled'])
+    return {'enabled': on, 'ports': rules[0]['dst-port'] if rules else '',
+            'packets': rules[0]['packets'] if rules else '0', 'timeout': AUTOBAN_TIMEOUT}
+
+
+def enable_autoban(run):
+    """Quem tentar uma porta sensível vinda da internet vai para a lista de
+    bloqueados por 1 dia. As portas que estão redirecionadas ficam de fora."""
+    ports = [p for p in AUTOBAN_PORTS if p not in _forwarded_ports(run)]
+    if not ports:
+        raise RouterError('Todas as portas sensíveis estão redirecionadas; nada a vigiar.')
+    _ensure_ban_rule(run)
+    plist = ','.join(str(p) for p in ports)
+    write(run, f'/ip firewall raw remove [find where comment="{AUTOBAN_RULE}"]')
+    write(run, f'/ip firewall raw add chain=prerouting action=add-src-to-address-list '
+               f'in-interface-list=WAN protocol=tcp dst-port={plist} address-list={BAN_LIST} '
+               f'address-list-timeout={AUTOBAN_TIMEOUT} comment="{AUTOBAN_RULE}" '
+               f'place-before=[find where comment="{BAN_RULE}"]')
+    return plist
+
+
+def disable_autoban(run):
+    write(run, f'/ip firewall raw set [find where comment="{AUTOBAN_RULE}"] disabled=yes')
+
+
+def set_upnp(run, enabled):
+    write(run, f'/ip upnp set enabled={"yes" if enabled else "no"}')
+
+
+def ban_ip(run, ip, note='', timeout=''):
+    ip = check_public_ip(ip)
+    note = check_text(note, 'Nota') if note else ''
+    if timeout not in BAN_TIMEOUTS:
+        raise RouterError('Duração inválida.')
+    _ensure_ban_rule(run)
+    # Se já lá está (ex.: bloqueio automático de 1 dia), substitui pela escolha nova.
+    write(run, f'/ip firewall address-list remove [find where list={BAN_LIST} and address={ip}]')
+    tmo = f' timeout={timeout}' if timeout else ''
+    write(run, f'/ip firewall address-list add list={BAN_LIST} address={ip}{tmo} '
                f'comment="{ros_str(note or "bloqueado no painel")}"')
     write(run, f'/ip firewall connection remove [find where src-address={ip}]')
     return ip
@@ -897,3 +969,121 @@ def unban_ip(run, ip):
     ip = check_public_ip(ip)
     write(run, f'/ip firewall address-list remove [find where list={BAN_LIST} and address={ip}]')
     return ip
+
+
+# ---------------------------------------------------------------------------
+# Segurança: o que sai da rede (aparelhos de casa a falar com a internet)
+# ---------------------------------------------------------------------------
+
+# Portas de destino que um aparelho normal de casa quase nunca usa para fora.
+SUSPICIOUS_OUT = {
+    23: 'Telnet', 2323: 'Telnet alternativo (típico de botnets)', 5555: 'ADB do Android',
+    6666: 'IRC', 6667: 'IRC (usado para controlar botnets)', 6668: 'IRC', 6669: 'IRC',
+    25: 'envio direto de e-mail (spam)', 1080: 'proxy SOCKS', 3128: 'proxy HTTP',
+    4444: 'porta comum de malware', 31337: 'porta comum de malware',
+}
+# Rastreadores conhecidos (sobretudo TVs que registam o que se está a ver).
+TRACKERS = {
+    'alphonso.tv': 'regista o que vês na TV (ACR)', 'samba.tv': 'regista o que vês na TV (ACR)',
+    'samsungacr.com': 'regista o que vês na TV (ACR)', 'lgtvsdp.com': 'publicidade/estatísticas da TV LG',
+    'lgsmartad.com': 'publicidade da TV LG', 'vizio.com': 'estatísticas da TV',
+    'doubleclick.net': 'publicidade', 'app-measurement.com': 'estatísticas de apps',
+}
+COMMON_OUT = {53, 80, 123, 443, 853, 993, 587, 465, 3478, 5222, 5223, 5228, 8883, 51820}
+MANY_DESTS = 60          # servidores diferentes em simultâneo
+UPLOAD_HEAVY = 50 << 20  # 50 MiB enviados nas ligações abertas
+
+
+def _dns_names(run):
+    names = {}
+    for r in _rows(run, '/ip dns cache', ['name', 'data'], 'where type="A"'):
+        if r['data'] and r['name'] and r['data'] not in names:
+            names[r['data']] = r['name']
+    return names
+
+
+def get_outbound(run, lan, router_ip='', server_ip=''):
+    """Ligações abertas agora de cada aparelho da rede para a internet, com
+    sinais de alerta (portas estranhas, DNS próprio, muitos destinos, muito envio)."""
+    conns = _rows(run, '/ip firewall connection',
+                  ['protocol', 'src-address', 'dst-address', 'dst-port',
+                   'orig-bytes', 'repl-bytes', 'orig-fasttrack-bytes', 'repl-fasttrack-bytes'],
+                  f'where src-address in {lan} and dstnat=no')
+    leases = {l['address']: l for l in get_dhcp(run)['leases']}
+    names = _dns_names(run)
+    devs = {}
+    for c in conns:
+        src, dst = c['src-address'], c['dst-address']
+        try:
+            if not ipaddress.ip_address(dst).is_global:
+                continue
+        except ValueError:
+            continue
+        lease = leases.get(src, {})
+        d = devs.setdefault(src, {
+            'ip': src, 'name': lease.get('name', ''), 'mac': lease.get('mac-address', ''),
+            'lease_id': lease.get('.id', ''), 'conns': 0, 'up': 0, 'down': 0,
+            'dests': {}, 'ports': {}, 'flags': [], 'dns': set(), 'odd': {}})
+        up = _int(c['orig-bytes']) + _int(c['orig-fasttrack-bytes'])
+        down = _int(c['repl-bytes']) + _int(c['repl-fasttrack-bytes'])
+        port = _int(c['dst-port'])
+        proto = c['protocol'].upper()
+        d['conns'] += 1
+        d['up'] += up
+        d['down'] += down
+        t = d['dests'].setdefault(dst, {'ip': dst, 'name': names.get(dst, ''), 'ports': set(),
+                                        'up': 0, 'down': 0, 'proto': proto})
+        t['ports'].add(port)
+        t['up'] += up
+        t['down'] += down
+        d['ports'][port] = d['ports'].get(port, 0) + 1
+        if port in (53, 853) and dst != router_ip:
+            d['dns'].add(dst)
+        if port in SUSPICIOUS_OUT:
+            d['odd'].setdefault(port, set()).add(dst)
+    out = []
+    for d in devs.values():
+        level = 0
+        for port, dsts in sorted(d['odd'].items()):
+            d['flags'].append(('danger', f'Liga-se à porta {port} — {SUSPICIOUS_OUT[port]} '
+                                         f'({len(dsts)} destino{"s" if len(dsts) > 1 else ""})'))
+            level = 2
+        tracked = {}
+        for t in d['dests'].values():
+            for dom, why in TRACKERS.items():
+                if t['name'] == dom or t['name'].endswith('.' + dom):
+                    tracked.setdefault(why, set()).add(dom)
+        for why, doms in tracked.items():
+            d['flags'].append(('warn', f'Rastreio: {", ".join(sorted(doms))} — {why}'))
+            level = max(level, 1)
+        rare = sorted(p for p in d['ports'] if p not in COMMON_OUT and p not in SUSPICIOUS_OUT)
+        is_server = server_ip and d['ip'] == server_ip
+        if rare and not is_server and len(rare) <= 10:
+            d['flags'].append(('info', 'Portas pouco comuns: ' + ', '.join(map(str, rare)) +
+                                       ' (normal em câmaras e boxes com "nuvem" própria)'))
+        if is_server:
+            d['name'] = d['name'] or 'Este Pi (servidor)'
+            d['flags'].append(('info', 'É o servidor da casa (torrents, Plex, túnel Cloudflare): '
+                                       'muitas ligações e muito envio são normais aqui'))
+        if len(d['dests']) >= MANY_DESTS and not is_server:
+            hint = ' — normal se for o servidor de torrents' if d['ports'].get(443, 0) < d['conns'] / 2 else ''
+            d['flags'].append(('warn', f'Fala com {len(d["dests"])} servidores ao mesmo tempo{hint}'))
+            level = max(level, 1)
+        if d['up'] >= UPLOAD_HEAVY and d['up'] > d['down'] * 2 and not is_server:
+            d['flags'].append(('warn', 'Envia muito mais do que recebe (pode estar a servir de proxy '
+                                       'a terceiros, comum em boxes Android baratas)'))
+            level = max(level, 1)
+        if d['dns']:
+            d['flags'].append(('info', 'Usa DNS próprio (' + ', '.join(sorted(d['dns'])) +
+                                       ') em vez do router'))
+        d['level'] = level
+        d['dest_count'] = len(d['dests'])
+        top = sorted(d['dests'].values(), key=lambda x: -(x['up'] + x['down']))[:15]
+        for t in top:
+            t['ports'] = sorted(t['ports'])
+        d['top'] = top
+        d['odd_ports'] = sorted(d['odd'])
+        del d['dests'], d['odd']
+        d['dns'] = sorted(d['dns'])
+        out.append(d)
+    return sorted(out, key=lambda x: (-x['level'], -(x['up'] + x['down'])))

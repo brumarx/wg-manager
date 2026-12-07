@@ -225,6 +225,25 @@ def init_db():
             action TEXT NOT NULL,
             details TEXT NOT NULL DEFAULT ''
         );
+        CREATE TABLE IF NOT EXISTS sec_events (
+            ts TEXT NOT NULL,
+            src TEXT NOT NULL,
+            sport TEXT NOT NULL DEFAULT '',
+            dst TEXT NOT NULL DEFAULT '',
+            dport TEXT NOT NULL DEFAULT '',
+            proto TEXT NOT NULL,
+            target TEXT NOT NULL,
+            PRIMARY KEY (ts, src, sport, dport, proto)
+        );
+        CREATE INDEX IF NOT EXISTS sec_events_ts ON sec_events(ts);
+        CREATE TABLE IF NOT EXISTS sec_logins (
+            ts TEXT NOT NULL,
+            user TEXT NOT NULL,
+            ip TEXT NOT NULL,
+            via TEXT NOT NULL,
+            ok INTEGER NOT NULL,
+            PRIMARY KEY (ts, user, ip, via)
+        );
         CREATE TABLE IF NOT EXISTS traffic_daily (
             peer_id INTEGER NOT NULL,
             day TEXT NOT NULL,
@@ -1477,6 +1496,103 @@ def run_auto_backup():
     conn.close()
 
 
+# ---------------------------------------------------------------------------
+# Segurança: histórico das tentativas (o router só guarda as últimas 1500)
+# ---------------------------------------------------------------------------
+
+SEC_KEEP_DAYS = 30
+SEC_COLLECT_INTERVAL = 300
+_sec_lock = threading.Lock()
+
+
+def sec_collect():
+    """Copia as tentativas e os logins do router para a base de dados.
+    Avisa por Telegram (se configurado) de logins falhados novos."""
+    with _sec_lock:
+        ev = mkcfg.get_security_events(mikrotik_run)['events']
+        logins = mkcfg.get_exposure_logins(mikrotik_run)
+        conn = get_db()
+        conn.executemany(
+            'INSERT OR IGNORE INTO sec_events (ts, src, sport, dst, dport, proto, target) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?)',
+            [(e['time'], e['src'], e['sport'], e['dst'], e['dport'], e['proto'], e['target'])
+             for e in ev])
+        new_fails = []
+        for l in logins:
+            cur = conn.execute('INSERT OR IGNORE INTO sec_logins (ts, user, ip, via, ok) '
+                               'VALUES (?, ?, ?, ?, ?)',
+                               (l['time'], l['user'], l['ip'], l['via'], int(l['ok'])))
+            if cur.rowcount and not l['ok']:
+                new_fails.append(l)
+        cutoff = (datetime.now() - timedelta(days=SEC_KEEP_DAYS)).strftime('%Y-%m-%d')
+        conn.execute('DELETE FROM sec_events WHERE ts < ?', (cutoff,))
+        conn.execute('DELETE FROM sec_logins WHERE ts < ?', (cutoff,))
+        conn.commit()
+        conn.close()
+    if new_fails:
+        lines = [f'• {l["user"]} de {l["ip"]} via {l["via"]} ({l["time"]})' for l in new_fails[:10]]
+        send_telegram('⚠️ MikroTik: login falhado\n' + '\n'.join(lines))
+
+
+def _sec_noise_sql(hide_noise):
+    if not hide_noise:
+        return '', []
+    ports = sorted(mkcfg.NOISE_PORTS)
+    protos = sorted(mkcfg.NOISE_PROTOS)
+    sql = (f' AND dport NOT IN ({",".join("?" * len(ports))})'
+           f' AND proto NOT IN ({",".join("?" * len(protos))})')
+    return sql, [str(p) for p in ports] + protos
+
+
+def sec_history(days, hide_noise):
+    since = (datetime.now() - timedelta(days=days - 1)).strftime('%Y-%m-%d')
+    noise, args = _sec_noise_sql(hide_noise)
+    where = f'WHERE ts >= ?{noise}'
+    a = [since] + args
+    conn = get_db()
+    q = lambda sql: [dict(r) for r in conn.execute(sql, a)]
+    daily_rows = {r['day']: r for r in q(
+        f'SELECT substr(ts,1,10) AS day, COUNT(*) AS n, COUNT(DISTINCT src) AS ips '
+        f'FROM sec_events {where} GROUP BY day')}
+    by_ip = q(f'SELECT src AS ip, COUNT(*) AS count, MIN(ts) AS first, MAX(ts) AS last, '
+              f'GROUP_CONCAT(DISTINCT dport) AS ports FROM sec_events {where} '
+              f'GROUP BY src ORDER BY count DESC LIMIT 30')
+    for r in by_ip:
+        r['ports'] = sorted({int(x) for x in (r['ports'] or '').split(',') if x.isdigit()})
+    by_port = q(f'SELECT proto, dport AS port, COUNT(*) AS count, COUNT(DISTINCT src) AS ips '
+                f'FROM sec_events {where} GROUP BY proto, dport ORDER BY count DESC LIMIT 15')
+    for r in by_port:
+        r['service'] = mkcfg.port_label(r['port'])
+    events = q(f'SELECT ts AS time, src, sport, dst, dport, proto, target FROM sec_events '
+               f'{where} ORDER BY ts DESC LIMIT 300')
+    for e in events:
+        e['service'] = mkcfg.port_label(e['dport'])
+    total = conn.execute(f'SELECT COUNT(*), COUNT(DISTINCT src), MIN(ts), MAX(ts) '
+                         f'FROM sec_events {where}', a).fetchone()
+    fails = [dict(r) for r in conn.execute(
+        'SELECT * FROM sec_logins WHERE ok=0 AND ts >= ? ORDER BY ts DESC LIMIT 20', (since,))]
+    conn.close()
+    daily = []
+    for i in range(days):
+        d = (datetime.now() - timedelta(days=days - 1 - i)).strftime('%Y-%m-%d')
+        r = daily_rows.get(d, {})
+        daily.append({'day': d, 'n': r.get('n', 0), 'ips': r.get('ips', 0)})
+    peak = max((d['n'] for d in daily), default=0)
+    return {'events': events, 'by_ip': by_ip, 'by_port': by_port, 'daily': daily,
+            'peak': peak, 'total': total[0], 'total_ips': total[1],
+            'first': total[2] or '', 'last': total[3] or '', 'fails': fails}
+
+
+def sec_collect_loop():
+    time.sleep(90)
+    while True:
+        try:
+            sec_collect()
+        except Exception as exc:
+            print(f'[segurança] recolha falhou: {exc}', flush=True)
+        time.sleep(SEC_COLLECT_INTERVAL)
+
+
 def auto_backup_loop():
     """Verifica de hora a hora se já passou o intervalo desde o último backup automático."""
     time.sleep(60)  # deixa o painel arrancar primeiro
@@ -1755,8 +1871,23 @@ def _mk_action(action, f):
         mkcfg.disable_security_logging(run)
         return 'Registo de tentativas desligado (o bloqueio continua igual).', ''
     if action == 'ban':
-        ip = mkcfg.ban_ip(run, f.get('ip'), f.get('note', ''))
-        return f'O IP {ip} fica bloqueado: o router passa a ignorar tudo o que venha dele.', ip
+        tmo = f.get('timeout', '')
+        ip = mkcfg.ban_ip(run, f.get('ip'), f.get('note', ''), tmo)
+        dur = mkcfg.BAN_TIMEOUTS.get(tmo, '').lower()
+        return f'O IP {ip} fica bloqueado ({dur}): o router passa a ignorar tudo o que venha dele.', \
+            f'{ip} ({dur})'
+    if action == 'autoban_on':
+        ports = mkcfg.enable_autoban(run)
+        return (f'Bloqueio automático ligado: quem tentar as portas {ports} vindo da internet '
+                f'fica bloqueado 1 dia.'), ports
+    if action == 'autoban_off':
+        mkcfg.disable_autoban(run)
+        return 'Bloqueio automático desligado (os IPs já bloqueados ficam até expirar).', ''
+    if action == 'upnp':
+        on = f.get('enable') == '1'
+        mkcfg.set_upnp(run, on)
+        return ('UPnP ligado.' if on else 'UPnP desligado: os aparelhos de casa já não abrem portas sozinhos.'), \
+            'on' if on else 'off'
     if action == 'unban':
         ip = mkcfg.unban_ip(run, f.get('ip'))
         return f'O IP {ip} foi desbloqueado.', ip
@@ -1826,7 +1957,19 @@ def mikrotik_page():
             wan = mkcfg.get_wan(run)
             data['wan'] = wan
             data['sec'] = mkcfg.get_security_logging(run)
-            data['events'] = mkcfg.get_security_events(run)
+            data['hide_noise'] = request.args.get('ruido') != '1'
+            days = request.args.get('dias', '7')
+            data['days'] = int(days) if days in ('1', '7', '30') else 7
+            try:
+                sec_collect()
+            except Exception as exc:
+                print(f'[segurança] recolha falhou: {exc}', flush=True)
+            data['events'] = sec_history(data['days'], data['hide_noise'])
+            data['outbound'] = mkcfg.get_outbound(run, LAN_NETWORK, _gateway(), _pi_ip())
+            data['autoban'] = mkcfg.get_autoban(run)
+            data['autoban_ports'] = mkcfg.AUTOBAN_PORTS
+            data['ban_timeouts'] = mkcfg.BAN_TIMEOUTS
+            data['telegram'] = bool(os.environ.get('TELEGRAM_TOKEN') and os.environ.get('TELEGRAM_CHAT_ID'))
             data['incoming'] = mkcfg.get_incoming_connections(run, wan['address'])
             data['exposure'] = mkcfg.get_exposure(run)
             data['banned'] = mkcfg.list_banned(run)
@@ -1862,4 +2005,5 @@ if __name__ == '__main__':
     migrate_db()
     port = int(os.environ.get('PORT', 5000))
     threading.Thread(target=auto_backup_loop, daemon=True, name='auto-backup').start()
+    threading.Thread(target=sec_collect_loop, daemon=True, name='sec-collect').start()
     app.run(host='0.0.0.0', port=port, debug=False)
