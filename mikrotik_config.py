@@ -850,7 +850,7 @@ def _int(v):
         return 0
 
 
-def get_exposure(run):
+def get_exposure(run, logins=None):
     """O que está aberto à internet e quem entrou no router."""
     services = _rows(run, '/ip service', ['name', 'port', 'address', 'disabled', 'dynamic'])
     svc = []
@@ -860,11 +860,13 @@ def get_exposure(run):
         svc.append({'name': s['name'], 'port': s['port'],
                     'from': s['address'] or 'qualquer lado', 'open': not s['address']})
     upnp_on = run(':put [/ip upnp get enabled]\n').strip() == 'true'
-    upnp = [r for r in list_port_forwards(run) if r['dynamic']]
-    forwards = [r for r in list_port_forwards(run) if not r['dynamic'] and not r['disabled']]
+    pf = list_port_forwards(run)
+    upnp = [r for r in pf if r['dynamic']]
+    forwards = [r for r in pf if not r['dynamic'] and not r['disabled']]
     users = _rows(run, '/user', ['name', 'group', 'address', 'last-logged-in'])
     return {'services': svc, 'upnp_on': upnp_on, 'upnp': upnp, 'forwards': forwards,
-            'users': users, 'logins': list(reversed(get_exposure_logins(run)))[:30]}
+            'users': users,
+            'logins': logins if logins is not None else []}
 
 
 def get_exposure_logins(run):
@@ -990,6 +992,13 @@ TRACKERS = {
     'doubleclick.net': 'publicidade', 'app-measurement.com': 'estatísticas de apps',
 }
 COMMON_OUT = {53, 80, 123, 443, 853, 993, 587, 465, 3478, 5222, 5223, 5228, 8883, 51820}
+# Domínios de adware/controlo remoto vistos em boxes Android chinesas (ex.: X96Q).
+BAD_DOMAINS = {
+    'kytira.cc': 'adware (lockscreen) das boxes Android', 'bcytua.cc': 'adware das boxes Android',
+    'vivosoc.cc': 'adware das boxes Android', 'easycontrol.io': 'MDM: controlo remoto da box pelo fabricante',
+    'easycontrol.com': 'MDM: controlo remoto da box pelo fabricante', 'adups.com': 'atualizações forçadas (Adups FOTA, conhecido por espionagem)',
+    'doh.pub': 'DNS cifrado chinês usado por adware para se esconder',
+}
 MANY_DESTS = 60          # servidores diferentes em simultâneo
 UPLOAD_HEAVY = 50 << 20  # 50 MiB enviados nas ligações abertas
 
@@ -1058,6 +1067,14 @@ def get_outbound(run, lan, router_ip='', server_ip=''):
             for dom, why in TRACKERS.items():
                 if t['name'] == dom or t['name'].endswith('.' + dom):
                     tracked.setdefault(why, set()).add(dom)
+        bad = {}
+        for t in d['dests'].values():
+            for dom, why in BAD_DOMAINS.items():
+                if t['name'] == dom or t['name'].endswith('.' + dom):
+                    bad.setdefault(why, set()).add(t['name'])
+        for why, doms in bad.items():
+            d['flags'].append(('danger', f'Fala com {", ".join(sorted(doms))}: {why}'))
+            level = 2
         for why, doms in tracked.items():
             d['flags'].append(('warn', f'Rastreio: {", ".join(sorted(doms))} — {why}'))
             level = max(level, 1)
@@ -1222,3 +1239,20 @@ def mac_is_random(mac):
         return bool(int(mac.split(':')[0], 16) & 0x02)
     except (ValueError, IndexError):
         return False
+
+
+def name_device(run, ip, mac, lease_id, name, lan, gateway):
+    """Dá nome a um aparelho a partir da página Segurança. Se tem lease no DHCP,
+    fica reservado (mesmo IP) com esse nome; se tem IP fixo (só ARP), cria-se uma
+    reserva com o IP e o MAC atuais para o nome ficar guardado no router."""
+    name = check_text(name, 'Nome')
+    if not name:
+        raise RouterError('Escreve um nome.')
+    if lease_id:
+        make_static(run, lease_id)
+        write(run, f'/ip dhcp-server lease set {check_id(lease_id)} comment="{ros_str(name)}"')
+        return name
+    if not mac:
+        raise RouterError('Não sei o MAC deste aparelho; dá-lhe nome em Rede e DHCP.')
+    add_static_lease(run, mac, ip, name, lan, gateway)
+    return name

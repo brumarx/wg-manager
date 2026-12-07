@@ -1525,10 +1525,15 @@ SEC_COLLECT_INTERVAL = 300
 _sec_lock = threading.Lock()
 
 
+_sec_last_collect = 0.0
+
+
 def sec_collect():
     """Copia as tentativas e os logins do router para a base de dados.
     Avisa por Telegram (se configurado) de logins falhados novos."""
+    global _sec_last_collect
     with _sec_lock:
+        _sec_last_collect = time.time()
         ev = mkcfg.get_security_events(mikrotik_run)['events']
         logins = mkcfg.get_exposure_logins(mikrotik_run)
         conn = get_db()
@@ -1712,7 +1717,7 @@ def ip_info(ips, wait=5.0):
 
 def _describe_outbound(outbound):
     ips = [t['ip'] for d in outbound for t in d['top']]
-    info = ip_info(ips)
+    info = ip_info(ips, wait=1.0)
     for d in outbound:
         china = set()
         for t in d['top']:
@@ -1793,7 +1798,7 @@ def mac_vendors(macs):
     known = {r['oui']: dict(r) for r in conn.execute(
         f'SELECT * FROM mac_vendor WHERE oui IN ({",".join("?" * len(set(ouis.values())))})',
         list(set(ouis.values())))}
-    for oui in sorted(set(ouis.values()) - set(known))[:15]:
+    for oui in sorted(set(ouis.values()) - set(known))[:8]:
         company = country = ''
         try:
             req = urllib.request.Request(f'https://api.maclookup.app/v2/macs/{oui}',
@@ -1836,8 +1841,9 @@ def sec_dashboard(outbound, events, exposure, autoban, banned, sec):
     """Junta tudo num resumo: estado geral, achados por gravidade, gráficos."""
     findings = []   # (nível 0-3, título, detalhe, ação)
 
-    def add(level, title, detail='', action=''):
-        findings.append({'level': level, 'title': title, 'detail': detail, 'action': action})
+    def add(level, title, detail='', action='', devices=(), button=None):
+        findings.append({'level': level, 'title': title, 'detail': detail, 'action': action,
+                         'devices': list(devices), 'button': button})
 
     if events['fails']:
         f = events['fails'][0]
@@ -1854,10 +1860,13 @@ def sec_dashboard(outbound, events, exposure, autoban, banned, sec):
             'Um aparelho de casa abriu esta porta à internet sozinho.',
             'Se não reconheces, desliga o UPnP.')
     if not sec['enabled']:
-        add(2, 'O registo de tentativas está desligado', 'Assim não vês quem tenta entrar.', 'Liga-o abaixo.')
+        add(2, 'O registo de tentativas está desligado', 'Assim não vês quem tenta entrar.', '',
+            button=('sec_log_on', 'Ligar registo'))
     if not autoban['enabled']:
         add(1, 'O bloqueio automático de scanners está desligado',
-            'Quem procura SSH/WinBox/ambiente remoto pode continuar a tentar.', 'Liga-o abaixo (recomendado).')
+            'Quem procura SSH/WinBox/ambiente remoto vindo da internet pode continuar a tentar. Ligado, '
+            'esses IPs ficam bloqueados 1 dia e aparecem em "IPs bloqueados" com a etiqueta Automático.',
+            'Recomendado.', button=('autoban_on', 'Ligar agora'))
     for d in outbound:
         china = [t for k, t in d['flags'] if 'empresas chinesas' in t]
         if china and d['level'] < 2:
@@ -1872,12 +1881,14 @@ def sec_dashboard(outbound, events, exposure, autoban, banned, sec):
     for n in new_devices():
         add(1, f'Aparelho novo na rede: {n["name"] or n["ip"]}',
             f'Apareceu pela primeira vez a {n["first_seen"][:16].replace("T", " ")} (MAC {n["mac"]}).',
-            'Se não o reconheces, corta-lhe a internet em MikroTik → Controlo.')
+            'Se não o reconheces, corta-lhe a internet em MikroTik → Controlo.',
+            [n['ip']] if not n['name'] else [])
     unnamed = [d for d in outbound if not d['name'] and not d.get('random')]
     if unnamed:
         add(1, f'{len(unnamed)} aparelho(s) sem nome a falar com a internet',
             ', '.join(f'{d["ip"]}' + (f' ({d["vendor"]})' if d.get('vendor') else '') for d in unnamed),
-            'Dá-lhes um nome em MikroTik → Rede e DHCP para os reconheceres.')
+            'Quando souberes o que são, dá-lhes um nome (fica guardado no router).',
+            [d['ip'] for d in unnamed])
     nolease = [d for d in outbound if d.get('no_lease') and d['name'] != 'Este Pi (servidor)']
     if nolease:
         add(0, f'{len(nolease)} aparelho(s) com IP fixo, fora do DHCP',
@@ -1929,6 +1940,34 @@ def sec_dashboard(outbound, events, exposure, autoban, banned, sec):
             'senders': [{'label': d['label'], 'up': d['up'], 'down': d['down'],
                          'pct': d['up'] / max_up * 100, 'level': d['level']} for d in senders],
             'devices': len(outbound), 'blocked': len(banned)}
+
+
+SEC_VIEWS = ('resumo', 'aparelhos', 'entradas', 'protecao', 'router')
+
+
+_outbound_cache = {'t': 0.0, 'data': None}
+OUTBOUND_TTL = 60
+
+
+def _outbound_cached(force=False):
+    """As ligações ativas demoram ~4 s a ler do router; guardam-se 1 minuto para
+    mudar entre Resumo e Aparelhos ser imediato. Devolve uma cópia (o resto da
+    página acrescenta-lhe coisas)."""
+    import copy
+    if force or not _outbound_cache['data'] or time.time() - _outbound_cache['t'] > OUTBOUND_TTL:
+        _outbound_cache['data'] = _describe_outbound(
+            mkcfg.get_outbound(mikrotik_run, LAN_NETWORK, _gateway(), _pi_ip()))
+        _outbound_cache['t'] = time.time()
+    return copy.deepcopy(_outbound_cache['data'])
+
+
+def _db_logins():
+    """Logins guardados no Pi (o log do router perde-os depressa), mais recentes primeiro."""
+    conn = get_db()
+    rows = [{'time': r['ts'], 'user': r['user'], 'ip': r['ip'], 'via': r['via'], 'ok': bool(r['ok'])}
+            for r in conn.execute('SELECT * FROM sec_logins ORDER BY ts DESC LIMIT 30')]
+    conn.close()
+    return rows
 
 
 def sec_collect_loop():
@@ -2224,6 +2263,10 @@ def _mk_action(action, f):
         dur = mkcfg.BAN_TIMEOUTS.get(tmo, '').lower()
         return f'O IP {ip} fica bloqueado ({dur}): o router passa a ignorar tudo o que venha dele.', \
             f'{ip} ({dur})'
+    if action == 'device_name':
+        name = mkcfg.name_device(run, f.get('ip', '').strip(), f.get('mac', '').strip(),
+                                 f.get('lease_id', '').strip(), f.get('name'), lan, _gateway())
+        return f'O aparelho {f.get("ip")} passa a chamar-se "{name}".', f'{f.get("mac")} {f.get("ip")} -> {name}'
     if action == 'autoban_on':
         ports = mkcfg.enable_autoban(run)
         return (f'Bloqueio automático ligado: quem tentar as portas {ports} vindo da internet '
@@ -2302,32 +2345,49 @@ def mikrotik_page():
             data['days'] = mkcfg.DAYS
             data['day_names'] = mkcfg.DAY_NAMES
         elif tab == 'seguranca':
-            wan = mkcfg.get_wan(run)
-            data['wan'] = wan
-            data['sec'] = mkcfg.get_security_logging(run)
+            vista = request.args.get('vista', 'resumo')
+            if vista not in SEC_VIEWS:
+                vista = 'resumo'
+            data['vista'] = vista
+            data.update({'dash': None, 'outbound': [], 'events': None})
+            # A recolha (lenta: lê 1500 linhas do router) corre sozinha a cada 5 min;
+            # a página só a força se nunca correu ou se pedirem "Atualizar agora".
+            if request.args.get('atualizar') or time.time() - _sec_last_collect > SEC_COLLECT_INTERVAL + 60:
+                try:
+                    sec_collect()
+                except Exception as exc:
+                    print(f'[segurança] recolha falhou: {exc}', flush=True)
+            data['collected_ago'] = int((time.time() - _sec_last_collect) / 60) if _sec_last_collect else None
             data['hide_noise'] = request.args.get('ruido') != '1'
             days = request.args.get('dias', '7')
             data['days'] = int(days) if days in ('1', '7', '30') else 7
-            try:
-                sec_collect()
-            except Exception as exc:
-                print(f'[segurança] recolha falhou: {exc}', flush=True)
-            data['events'] = sec_history(data['days'], data['hide_noise'])
-            data['ipinfo'] = ip_info([r['ip'] for r in data['events']['by_ip']], wait=3.0)
-            for i in data['ipinfo'].values():
-                i['scanner'] = mkcfg.scanner_label(i.get('ptr', ''), i.get('org', ''))
-            data['outbound'] = _describe_outbound(
-                mkcfg.get_outbound(run, LAN_NETWORK, _gateway(), _pi_ip()))
-            data['autoban'] = mkcfg.get_autoban(run)
-            data['autoban_ports'] = mkcfg.AUTOBAN_PORTS
-            data['ban_timeouts'] = mkcfg.BAN_TIMEOUTS
-            data['telegram'] = bool(os.environ.get('TELEGRAM_TOKEN') and os.environ.get('TELEGRAM_CHAT_ID'))
-            data['incoming'] = mkcfg.get_incoming_connections(run, wan['address'])
-            data['exposure'] = mkcfg.get_exposure(run)
-            data['banned'] = mkcfg.list_banned(run)
-            data['dash'] = sec_dashboard(data['outbound'], data['events'], data['exposure'],
-                                         data['autoban'], data['banned'], data['sec'])
-            data['peer_names'] = _peer_names_by_endpoint()
+            if vista in ('resumo', 'entradas', 'router'):
+                data['events'] = sec_history(data['days'] if vista == 'entradas' else 7,
+                                             data['hide_noise'] if vista == 'entradas' else True)
+            if vista in ('resumo', 'protecao'):
+                data['wan'] = mkcfg.get_wan(run)
+                data['sec'] = mkcfg.get_security_logging(run)
+                data['autoban'] = mkcfg.get_autoban(run)
+                data['autoban_ports'] = mkcfg.AUTOBAN_PORTS
+                data['banned'] = mkcfg.list_banned(run)
+                data['ban_timeouts'] = mkcfg.BAN_TIMEOUTS
+            if vista in ('resumo', 'protecao', 'router'):
+                data['exposure'] = mkcfg.get_exposure(run, logins=_db_logins() if vista == 'router' else None)
+            if vista in ('resumo', 'aparelhos'):
+                data['outbound'] = _outbound_cached(force=bool(request.args.get('atualizar')))
+            if vista == 'resumo':
+                data['dash'] = sec_dashboard(data['outbound'], data['events'], data['exposure'],
+                                             data['autoban'], data['banned'], data['sec'])
+            if vista == 'entradas':
+                data['sec'] = mkcfg.get_security_logging(run)
+                data['ipinfo'] = ip_info([r['ip'] for r in data['events']['by_ip']], wait=0.5)
+                for i in data['ipinfo'].values():
+                    i['scanner'] = mkcfg.scanner_label(i.get('ptr', ''), i.get('org', ''))
+                wan = mkcfg.get_wan(run)
+                data['incoming'] = mkcfg.get_incoming_connections(run, wan['address'])
+                data['peer_names'] = _peer_names_by_endpoint()
+            if vista == 'router':
+                data['telegram'] = bool(os.environ.get('TELEGRAM_TOKEN') and os.environ.get('TELEGRAM_CHAT_ID'))
     except Exception as exc:
         error = f'Não consegui ler a configuração do MikroTik: {exc}'
     return render_template('mikrotik.html', tab=tab, tabs=MK_TABS, error=error,
@@ -2351,7 +2411,8 @@ def mikrotik_action():
     else:
         log_action(f'mikrotik_{action}', detail or '')
         flash(message)
-    return redirect(url_for('mikrotik_page', tab=tab))
+    vista = request.form.get('vista', '')
+    return redirect(url_for('mikrotik_page', tab=tab, vista=vista if vista in SEC_VIEWS else None))
 
 
 if __name__ == '__main__':
