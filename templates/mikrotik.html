@@ -566,6 +566,7 @@
     <strong>{{ d.name or '(sem nome)' }}</strong> <code class="meta">{{ d.ip }}</code>
     <span class="meta">· {{ d.conns }} ligações · {{ d.dest_count }} servidores · ↑ {{ d.up|filesizeformat }} ↓ {{ d.down|filesizeformat }}</span>
   </summary>
+  {% if d.summary %}<p class="meta" style="margin-top:10px">Fala sobretudo com: <strong style="color:var(--text)">{{ d.summary|join(' · ') }}</strong></p>{% endif %}
   {% if d.flags %}
   <ul class="sec-list" style="margin:10px 0">
     {% for kind, text in d.flags %}
@@ -574,12 +575,22 @@
   </ul>
   {% endif %}
   <table class="table-cards sec-dests">
-    <thead><tr><th>Servidor</th><th>Porta</th><th>Enviado</th><th>Recebido</th></tr></thead>
+    <thead><tr><th>Para onde</th><th>De quem é</th><th>O que é enviado</th><th>Enviado</th><th>Recebido</th></tr></thead>
     <tbody>
     {% for t in d.top %}
     <tr{% if t.ports|select('in', d.odd_ports)|list %} class="sec-odd"{% endif %}>
-      <td class="card-title">{% if t.name %}{{ t.name }} <span class="meta small">{{ t.ip }}</span>{% else %}<code>{{ t.ip }}</code>{% endif %}</td>
-      <td data-label="Porta">{{ t.proto }} {{ t.ports|join(', ') }}</td>
+      <td class="card-title">
+        {% if t.service %}<strong>{{ t.service }}</strong>{% if t.china %} 🇨🇳{% endif %}<br>{% endif %}
+        <span class="small">{{ t.name or t.ptr or t.ip }}</span>
+        {% if t.name or t.ptr %}<span class="meta small"> {{ t.ip }}</span>{% endif %}
+      </td>
+      <td data-label="De quem é"><span class="small">{% if t.who %}{{ t.who }}{% elif t.pending %}<span class="meta">a identificar… recarrega daqui a pouco</span>{% else %}<span class="meta">desconhecido</span>{% endif %}
+        <br><a class="sec-look" href="https://ipinfo.io/{{ t.ip }}" target="_blank" rel="noopener noreferrer">🔎 ver na net</a></span></td>
+      <td data-label="O que é enviado"><span class="small">{{ t.purpose }}
+        {% for p in t.ports if p not in [80, 443, 53, 123, 853, 5228, 5223, 8883, 7844, 51820] %}
+        <a class="sec-look" href="https://www.speedguide.net/port.php?port={{ p }}" target="_blank" rel="noopener noreferrer">🔎 porta {{ p }}</a>{% endfor %}
+        <br><span class="meta">{{ t.proto }} {{ t.ports|join(', ') }} ·
+        {% if t.encrypted %}🔒 cifrado, o conteúdo não é visível{% elif t.encrypted is sameas false %}⚠️ não cifrado{% else %}formato desconhecido{% endif %}</span></span></td>
       <td data-label="Enviado">{{ t.up|filesizeformat }}</td>
       <td data-label="Recebido">{{ t.down|filesizeformat }}</td>
     </tr>
@@ -601,16 +612,20 @@
 {# ---- Quem mais tenta ---- #}
 <div class="page-header mk-subheader"><div>
   <h3>Quem mais tenta entrar</h3>
-  <p class="meta">IPs da internet com tentativas bloqueadas nos últimos {{ days }} dia(s). "Bloquear 7 dias" faz o router ignorar
+  <p class="meta">IPs da internet com tentativas bloqueadas nos últimos {{ days }} dia(s). Os marcados "Varrimento da internet"
+    são empresas que percorrem todos os IPs do mundo para catalogar serviços: não é ataque dirigido a ti. "Bloquear 7 dias" faz o router ignorar
     tudo o que venha desse IP.</p>
 </div></div>
 {% if ev.by_ip %}
 <table class="table-cards">
-  <thead><tr><th>IP</th><th>Tentativas</th><th>Portas tentadas</th><th>Primeira</th><th>Última</th><th></th></tr></thead>
+  <thead><tr><th>IP</th><th>De quem é</th><th>Tentativas</th><th>Portas tentadas</th><th>Primeira</th><th>Última</th><th></th></tr></thead>
   <tbody>
   {% for s in ev.by_ip %}
+  {% set i = ipinfo.get(s.ip, {}) %}
   <tr>
-    <td class="card-title"><code>{{ s.ip }}</code></td>
+    <td class="card-title"><code>{{ s.ip }}</code>{% if i.ptr %}<br><span class="meta small">{{ i.ptr }}</span>{% endif %}</td>
+    <td data-label="De quem é"><span class="small">{% if i.scanner %}<span class="badge badge-neutral">Varrimento da internet: {{ i.scanner }}</span><br>{% endif %}{{ i.org or '—' }}{% if i.country %} · {{ i.country }}{% endif %}
+      <br><a class="sec-look" href="https://www.abuseipdb.com/check/{{ s.ip }}" target="_blank" rel="noopener noreferrer">🔎 é conhecido por ataques?</a></span></td>
     <td data-label="Tentativas">{{ s.count }}</td>
     <td data-label="Portas"><span class="small">{% for p in s.ports[:8] %}{{ p }}{% if not loop.last %}, {% endif %}{% endfor %}{% if s.ports|length > 8 %} (+{{ s.ports|length - 8 }}){% endif %}</span></td>
     <td data-label="Primeira"><span class="small">{{ s.first }}</span></td>
@@ -793,6 +808,8 @@ tr.mk-disabled td { opacity: .5; }
 .sec-dev-warn { border-color: #78350f; }
 .sec-dests { margin-top: 10px; }
 tr.sec-odd td { color: var(--danger); }
+.sec-look { color: var(--primary); font-size: 11px; text-decoration: none; }
+.sec-look:hover { text-decoration: underline; }
 .mk-day input:checked + span { background: var(--primary); border-color: var(--primary); color: #fff; }
 .page-header .meta a { color: var(--primary); }
 @media (max-width: 700px) {

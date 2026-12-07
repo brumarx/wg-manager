@@ -236,6 +236,13 @@ def init_db():
             PRIMARY KEY (ts, src, sport, dport, proto)
         );
         CREATE INDEX IF NOT EXISTS sec_events_ts ON sec_events(ts);
+        CREATE TABLE IF NOT EXISTS ip_info (
+            ip TEXT PRIMARY KEY,
+            ptr TEXT NOT NULL DEFAULT '',
+            org TEXT NOT NULL DEFAULT '',
+            country TEXT NOT NULL DEFAULT '',
+            ts TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS sec_logins (
             ts TEXT NOT NULL,
             user TEXT NOT NULL,
@@ -1583,6 +1590,135 @@ def sec_history(days, hide_noise):
             'first': total[2] or '', 'last': total[3] or '', 'fails': fails}
 
 
+# Quem é o dono de um IP: DNS inverso + registo RDAP (rdap.org), em cache 30 dias.
+IP_INFO_DAYS = 30
+_ip_pool = None
+_ip_pending = set()
+_ip_pending_lock = threading.Lock()
+
+
+def _rdap_org(d):
+    """Nome da organização dona do bloco: o 'registrant' se existir; ignora
+    contactos genéricos (Admin, Abuse, mantenedores *-MNT)."""
+    best = ''
+    for e in d.get('entities', []):
+        roles = set(e.get('roles') or [])
+        fn = ''
+        for f in (e.get('vcardArray') or [None, []])[1]:
+            if f[0] == 'fn':
+                fn = str(f[3]).strip()
+        if not fn or fn.lower() in ('admin', 'abuse', 'noc', 'tech') or fn.upper().endswith('-MNT'):
+            continue
+        if roles & {'registrant', 'owner'}:
+            return fn
+        if not best and not roles <= {'abuse', 'technical', 'administrative', 'noc'}:
+            best = fn
+    for r in d.get('remarks') or []:
+        if (r.get('title') or '').lower() == 'description' and r.get('description'):
+            return best or str(r['description'][0])
+    return best or d.get('name') or ''
+
+
+def _rdap_lookup(ip):
+    import json
+    import urllib.error
+    import urllib.request
+    ptr = org = country = ''
+    try:
+        ptr = socket.gethostbyaddr(ip)[0]
+    except Exception:
+        pass
+    ok = False
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(f'https://rdap.org/ip/{ip}',
+                                         headers={'Accept': 'application/rdap+json',
+                                                  'User-Agent': 'wg-manager'})
+            with urllib.request.urlopen(req, timeout=8) as r:
+                d = json.load(r)
+            country = d.get('country') or ''
+            org = _rdap_org(d)
+            ok = True
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code != 429:
+                break
+            time.sleep(2 * (attempt + 1))
+        except Exception:
+            break
+    # Se falhou, guarda na mesma mas como "velho" para se tentar outra vez amanhã.
+    age = timedelta(0) if ok else timedelta(days=IP_INFO_DAYS - 1)
+    conn = get_db()
+    conn.execute('INSERT OR REPLACE INTO ip_info (ip, ptr, org, country, ts) VALUES (?, ?, ?, ?, ?)',
+                 (ip, ptr[:200], org[:120], country[:4],
+                  (datetime.now() - age).isoformat(timespec='seconds')))
+    conn.commit()
+    conn.close()
+    with _ip_pending_lock:
+        _ip_pending.discard(ip)
+
+
+def ip_info(ips, wait=5.0):
+    """Devolve {ip: {ptr, org, country}} do cache; os que faltam são procurados em
+    paralelo (espera até `wait` s; os mais lentos ficam para a próxima visita)."""
+    global _ip_pool
+    from concurrent.futures import ThreadPoolExecutor, wait as fwait
+    ips = sorted({i for i in ips if i})
+    if not ips:
+        return {}
+    cutoff = (datetime.now() - timedelta(days=IP_INFO_DAYS)).isoformat()
+    conn = get_db()
+    rows = conn.execute(f'SELECT * FROM ip_info WHERE ip IN ({",".join("?" * len(ips))})', ips).fetchall()
+    conn.close()
+    known = {r['ip']: dict(r) for r in rows if r['ts'] >= cutoff}
+    missing = [i for i in ips if i not in known]
+    if missing:
+        if _ip_pool is None:
+            _ip_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix='ipinfo')
+        futs = []
+        with _ip_pending_lock:
+            for i in missing:
+                if i not in _ip_pending:
+                    _ip_pending.add(i)
+                    futs.append(_ip_pool.submit(_rdap_lookup, i))
+        if futs:
+            fwait(futs, timeout=wait)
+        conn = get_db()
+        rows = conn.execute(f'SELECT * FROM ip_info WHERE ip IN ({",".join("?" * len(missing))})',
+                            missing).fetchall()
+        conn.close()
+        known.update({r['ip']: dict(r) for r in rows})
+    return known
+
+
+def _describe_outbound(outbound):
+    ips = [t['ip'] for d in outbound for t in d['top']]
+    info = ip_info(ips)
+    for d in outbound:
+        china = set()
+        for t in d['top']:
+            i = info.get(t['ip'], {})
+            t.update(mkcfg.describe_dest(t['name'], i.get('ptr', ''), i.get('org', ''),
+                                         i.get('country', ''), t['ports']))
+            t['ptr'] = i.get('ptr', '')
+            t['pending'] = t['ip'] not in info
+            if t['china']:
+                china.add(t['service'] or t['who'])
+        if china:
+            d['flags'].append(('warn' if d['level'] == 0 else 'info',
+                               'Envia dados para servidores de empresas chinesas: ' + ', '.join(sorted(china))))
+            d['level'] = max(d['level'], 1)
+        # resumo: para que serviços vai o tráfego deste aparelho
+        services = []
+        for t in d['top']:
+            label = t['service'] or t['who'] or t['name'] or t['ip']
+            if label not in services:
+                services.append(label)
+        d['summary'] = services[:5]
+    outbound.sort(key=lambda x: (-x['level'], -(x['up'] + x['down'])))
+    return outbound
+
+
 def sec_collect_loop():
     time.sleep(90)
     while True:
@@ -1965,7 +2101,11 @@ def mikrotik_page():
             except Exception as exc:
                 print(f'[segurança] recolha falhou: {exc}', flush=True)
             data['events'] = sec_history(data['days'], data['hide_noise'])
-            data['outbound'] = mkcfg.get_outbound(run, LAN_NETWORK, _gateway(), _pi_ip())
+            data['ipinfo'] = ip_info([r['ip'] for r in data['events']['by_ip']], wait=3.0)
+            for i in data['ipinfo'].values():
+                i['scanner'] = mkcfg.scanner_label(i.get('ptr', ''), i.get('org', ''))
+            data['outbound'] = _describe_outbound(
+                mkcfg.get_outbound(run, LAN_NETWORK, _gateway(), _pi_ip()))
             data['autoban'] = mkcfg.get_autoban(run)
             data['autoban_ports'] = mkcfg.AUTOBAN_PORTS
             data['ban_timeouts'] = mkcfg.BAN_TIMEOUTS

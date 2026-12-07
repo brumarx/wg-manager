@@ -1087,3 +1087,120 @@ def get_outbound(run, lan, router_ip='', server_ip=''):
         d['dns'] = sorted(d['dns'])
         out.append(d)
     return sorted(out, key=lambda x: (-x['level'], -(x['up'] + x['down'])))
+
+
+# ---------------------------------------------------------------------------
+# Descrever destinos: quem é o servidor e para que serve a ligação
+# ---------------------------------------------------------------------------
+
+# Para que serve uma ligação, pela porta de destino.
+OUT_PORT_PURPOSE = {
+    443: ('Ligação web cifrada (HTTPS)', True),
+    80: ('Ligação web NÃO cifrada (HTTP), o conteúdo vai às claras', False),
+    5228: ('Notificações push do Google (mensagens, avisos das apps)', True),
+    5223: ('Notificações push (Apple/Huawei)', True),
+    5222: ('Mensagens instantâneas (XMPP)', True),
+    8883: ('Telemetria de aparelho inteligente (MQTT cifrado): o aparelho reporta à nuvem do fabricante', True),
+    1883: ('Telemetria de aparelho inteligente (MQTT NÃO cifrado)', False),
+    123: ('Acertar o relógio (NTP)', False),
+    53: ('Pedidos de DNS (que site/servidor procura)', False),
+    853: ('Pedidos de DNS cifrados', True),
+    3478: ('Chamadas de voz/vídeo (STUN/TURN)', False),
+    19302: ('Chamadas de voz/vídeo do Google (STUN)', False),
+    7844: ('Túnel Cloudflare (publica serviços do Pi na internet)', True),
+    51820: ('VPN WireGuard', True),
+    4433: ('Ligação cifrada em porta alternativa', True),
+    993: ('E-mail (IMAP cifrado)', True),
+    587: ('Envio de e-mail cifrado', True),
+}
+
+# Serviço, pelo nome do servidor (sufixo do domínio).
+SERVICE_DOMAINS = [
+    ('googleapis.com', 'Google (serviços das apps Android)'), ('gstatic.com', 'Google'),
+    ('google.com', 'Google'), ('1e100.net', 'Google'), ('googlevideo.com', 'YouTube (vídeo)'),
+    ('youtube.com', 'YouTube'), ('ytimg.com', 'YouTube'), ('googleusercontent.com', 'Google'),
+    ('whatsapp.net', 'WhatsApp'), ('whatsapp.com', 'WhatsApp'), ('facebook.com', 'Meta (Facebook/Instagram/WhatsApp)'),
+    ('fbcdn.net', 'Meta (Facebook/Instagram)'), ('instagram.com', 'Instagram'),
+    ('cloudfront.net', 'Amazon CloudFront (CDN usada por muitas apps)'), ('amazonaws.com', 'Amazon AWS (servidores alugados por muitas empresas)'),
+    ('netflix.com', 'Netflix'), ('nflxvideo.net', 'Netflix (vídeo)'), ('plex.direct', 'Plex'), ('plex.tv', 'Plex'),
+    ('spotify.com', 'Spotify'), ('apple.com', 'Apple'), ('icloud.com', 'Apple iCloud'),
+    ('microsoft.com', 'Microsoft'), ('windows.com', 'Microsoft Windows'), ('azure.com', 'Microsoft Azure'),
+    ('cloudflare.com', 'Cloudflare'), ('akamaiedge.net', 'Akamai (CDN)'), ('akamai.net', 'Akamai (CDN)'),
+    ('tuyaeu.com', 'Tuya (nuvem de aparelhos inteligentes, empresa chinesa)'), ('tuya.com', 'Tuya (empresa chinesa)'),
+    ('xiaomi.com', 'Xiaomi'), ('mi.com', 'Xiaomi'), ('aliyuncs.com', 'Alibaba Cloud (empresa chinesa)'),
+    ('hicloud.com', 'Huawei Cloud'), ('samsung.com', 'Samsung'), ('lge.com', 'LG'), ('lgtvsdp.com', 'LG TV'),
+    ('alphonso.tv', 'Alphonso: regista o que vês na TV para publicidade'), ('accenture.com', 'Accenture'),
+    ('tiktokv.com', 'TikTok'), ('tiktokcdn.com', 'TikTok'), ('roblox.com', 'Roblox'),
+    ('playstation.net', 'PlayStation'), ('steamserver.net', 'Steam'),
+]
+
+# Empresa dona do IP (vinda do registo RDAP) -> descrição curta.
+ORG_HINTS = [
+    ('alibaba', 'Alibaba Cloud (empresa chinesa)', True), ('ucloud', 'UCloud (empresa chinesa)', True),
+    ('tencent', 'Tencent (empresa chinesa)', True), ('huawei', 'Huawei Cloud (empresa chinesa)', True),
+    ('baidu', 'Baidu (empresa chinesa)', True), ('china', 'Operador chinês', True),
+    ('tuya', 'Tuya (empresa chinesa)', True), ('xiaomi', 'Xiaomi (empresa chinesa)', True),
+    ('bytedance', 'ByteDance/TikTok (empresa chinesa)', True),
+    ('amazon', 'Amazon AWS (servidores alugados por muitas empresas)', False), ('a100 row', 'Amazon AWS', False),
+    ('google', 'Google', False), ('meta platforms', 'Meta (Facebook/Instagram/WhatsApp)', False),
+    ('facebook', 'Meta (Facebook/Instagram/WhatsApp)', False), ('microsoft', 'Microsoft', False),
+    ('apple', 'Apple', False), ('cloudflare', 'Cloudflare', False), ('akamai', 'Akamai (CDN)', False),
+    ('netflix', 'Netflix', False), ('ovh', 'OVH (servidores alugados)', False),
+    ('hetzner', 'Hetzner (servidores alugados)', False), ('digitalocean', 'DigitalOcean (servidores alugados)', False),
+]
+
+
+def describe_dest(name='', ptr='', org='', country='', ports=()):
+    """Devolve {'who', 'service', 'purpose', 'encrypted', 'china'} para mostrar."""
+    host = (name or ptr or '').lower()
+    service = ''
+    for suffix, label in SERVICE_DOMAINS:
+        if host == suffix or host.endswith('.' + suffix):
+            service = label
+            break
+    china = False
+    org_l = (org or '').lower()
+    for key, label, cn in ORG_HINTS:
+        if key in org_l:
+            service = service or label
+            china = china or cn
+            break
+    if country == 'CN':
+        china = True
+    purposes, enc = [], []
+    for p in ports:
+        if p in OUT_PORT_PURPOSE:
+            text, e = OUT_PORT_PURPOSE[p]
+            purposes.append(text)
+            enc.append(e)
+        elif p in SUSPICIOUS_OUT:
+            purposes.append(f'Porta {p}: {SUSPICIOUS_OUT[p]}')
+            enc.append(False)
+        else:
+            purposes.append(f'Protocolo próprio do fabricante (porta {p}); o conteúdo não é visível')
+            enc.append(None)
+    who = org or ''
+    if country and who:
+        who += f' · {country}'
+    return {'who': who, 'service': service, 'purpose': '; '.join(purposes),
+            'encrypted': all(enc) if enc and None not in enc else None, 'china': china}
+
+
+# Empresas que varrem a internet inteira para mapear serviços (motores de busca de
+# aparelhos/investigação). Não é um ataque dirigido a ti, mas indexam o que encontram.
+KNOWN_SCANNERS = [
+    ('modat.io', 'Modat'), ('onyphe.net', 'ONYPHE'), ('shodan.io', 'Shodan'),
+    ('censys', 'Censys'), ('shadowserver.org', 'Shadowserver'), ('stretchoid.com', 'Stretchoid'),
+    ('internet-measurement.com', 'Internet Measurement'), ('binaryedge', 'BinaryEdge'),
+    ('criminalip', 'Criminal IP'), ('recyber.net', 'ReCyber'), ('expanse', 'Palo Alto Expanse'),
+    ('internettl.org', 'InterNetTL'), ('leakix', 'LeakIX'), ('netsystemsresearch', 'Net Systems Research'),
+    ('rapid7', 'Rapid7 (Project Sonar)'), ('alphastrike', 'AlphaStrike'), ('driftnet', 'Driftnet'),
+]
+
+
+def scanner_label(ptr='', org=''):
+    text = f'{ptr} {org}'.lower()
+    for key, label in KNOWN_SCANNERS:
+        if key in text:
+            return label
+    return ''
