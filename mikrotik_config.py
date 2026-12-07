@@ -670,3 +670,230 @@ def clear_schedule(run, lease_id):
     write(run, f'/system scheduler remove [find where name="wgm-horario-{mac.replace(":", "")}"]')
     return lease
 
+
+
+# ---------------------------------------------------------------------------
+# Segurança: tentativas vindas da internet
+# ---------------------------------------------------------------------------
+# As regras-base do router deitam fora o que vem da internet sem registar nada.
+# O painel põe à frente delas regras "log" (limitadas, para não encher a memória)
+# e manda o tópico firewall para um buffer próprio, separado do log normal.
+
+SEC_BUFFER = 'wgmseg'
+SEC_LINES = 1500
+SEC_RULE_IN = 'wgm: registar tentativas (para o router)'
+SEC_RULE_FWD = 'wgm: registar tentativas (para a rede)'
+SEC_PREFIX_IN = 'WAN-IN'
+SEC_PREFIX_FWD = 'WAN-FWD'
+# Por IP de origem: no máximo 5 seguidos e depois 1 por minuto (senão um só IP
+# insistente — ex.: torrents — enchia o buffer em minutos); e 10/s no total.
+SEC_LIMIT = 'dst-limit=1/1m,5,src-address/10m limit=10,20:packet'
+DEFCONF_DROP_IN = 'defconf: drop all not coming from LAN'
+DEFCONF_DROP_FWD = 'defconf: drop all from WAN not DSTNATed'
+BAN_LIST = 'wgm-internet-bloqueados'
+BAN_RULE = 'wgm: bloquear IPs da internet'
+
+PORT_NAMES = {
+    21: 'FTP', 22: 'SSH', 23: 'Telnet', 25: 'SMTP', 53: 'DNS', 80: 'HTTP', 110: 'POP3',
+    123: 'NTP', 135: 'Windows RPC', 137: 'NetBIOS', 139: 'NetBIOS', 143: 'IMAP',
+    161: 'SNMP', 443: 'HTTPS', 445: 'Windows SMB', 500: 'IPsec', 993: 'IMAPS',
+    1433: 'MS SQL', 1723: 'PPTP', 1900: 'UPnP', 2000: 'MikroTik btest', 3306: 'MySQL',
+    3389: 'Ambiente remoto (RDP)', 5060: 'VoIP (SIP)', 5432: 'PostgreSQL', 5900: 'VNC',
+    6379: 'Redis', 7547: 'TR-069 (gestão da operadora)', 8080: 'HTTP alternativo',
+    8291: 'WinBox', 8443: 'HTTPS alternativo', 8728: 'MikroTik API', 8729: 'MikroTik API',
+    32400: 'Plex', 51413: 'BitTorrent (porta padrão)', 51820: 'WireGuard', 63294: 'Transmission',
+    6881: 'BitTorrent',
+}
+
+_PROTO_NAMES = {'1': 'ICMP', '2': 'IGMP', '6': 'TCP', '17': 'UDP', '47': 'GRE', '50': 'ESP'}
+
+_LOG_RE = re.compile(
+    r'^(?P<prefix>WAN-IN|WAN-FWD)\b.*?proto (?P<proto>[A-Za-z0-9]+)(?: \((?P<flags>[^)]*)\))?, '
+    r'(?P<src>[0-9.]+)(?::(?P<sport>\d+))?->(?P<dst>[0-9.]+)(?::(?P<dport>\d+))?')
+
+
+def port_label(port):
+    try:
+        return PORT_NAMES.get(int(port), '')
+    except (TypeError, ValueError):
+        return ''
+
+
+def check_public_ip(ip):
+    try:
+        addr = ipaddress.ip_address((ip or '').strip())
+    except ValueError:
+        raise RouterError(f'IP inválido: {ip}')
+    if addr.version != 4 or not addr.is_global:
+        raise RouterError('Só se bloqueiam IPs públicos da internet (não da rede de casa nem da VPN).')
+    return str(addr)
+
+
+def _count(run, path, where):
+    out = run(f':put [:len [{path} find where {where}]]\n').strip()
+    return int(out) if out.isdigit() else 0
+
+
+def get_security_logging(run):
+    rules = _rows(run, '/ip firewall filter', ['comment', 'disabled', 'packets'],
+                  f'where comment="{SEC_RULE_IN}" or comment="{SEC_RULE_FWD}"')
+    on = bool(rules) and all(not _bool(r['disabled']) for r in rules)
+    return {'installed': len(rules) == 2, 'enabled': on,
+            'has_buffer': _count(run, '/system logging action', f'name="{SEC_BUFFER}"') > 0}
+
+
+def _ensure_log_rule(run, chain, comment, prefix, extra, before_comment):
+    n = _count(run, '/ip firewall filter', f'comment="{comment}"')
+    if n:
+        write(run, f'/ip firewall filter set [find where comment="{comment}"] disabled=no {SEC_LIMIT}')
+        return
+    place = ''
+    target = run(f':put [:pick [/ip firewall filter find where comment="{before_comment}"] 0]\n').strip()
+    if _ID_RE.match(target):
+        place = f' place-before={target}'
+    write(run, f'/ip firewall filter add chain={chain} action=log in-interface-list=WAN {extra} '
+               f'{SEC_LIMIT} log-prefix="{prefix}" comment="{comment}"{place}')
+
+
+def enable_security_logging(run):
+    if not _count(run, '/system logging action', f'name="{SEC_BUFFER}"'):
+        write(run, f'/system logging action add name={SEC_BUFFER} target=memory '
+                   f'memory-lines={SEC_LINES} memory-stop-on-full=no')
+    if not _count(run, '/system logging', f'action={SEC_BUFFER}'):
+        write(run, f'/system logging add topics=firewall action={SEC_BUFFER}')
+    # A regra "info -> memory" de fábrica também apanha firewall,info: tirá-la de lá
+    # para as tentativas não empurrarem o log normal para fora.
+    write(run, ':foreach i in=[/system logging find where action=memory] do={'
+               ':if ([:tostr [/system logging get $i topics]] = "info") do={'
+               '/system logging set $i topics=info,!firewall}}')
+    _ensure_log_rule(run, 'input', SEC_RULE_IN, SEC_PREFIX_IN, '', DEFCONF_DROP_IN)
+    _ensure_log_rule(run, 'forward', SEC_RULE_FWD, SEC_PREFIX_FWD,
+                     'connection-state=new connection-nat-state=!dstnat', DEFCONF_DROP_FWD)
+
+
+def disable_security_logging(run):
+    write(run, f'/ip firewall filter set [find where comment="{SEC_RULE_IN}" or '
+               f'comment="{SEC_RULE_FWD}"] disabled=yes')
+
+
+def get_security_events(run):
+    """Lê o buffer de tentativas e devolve eventos + resumos por IP e por porta."""
+    rows = _rows(run, f'/log', ['time', 'message'], f'where buffer={SEC_BUFFER}')
+    events = []
+    for r in rows:
+        m = _LOG_RE.match(r['message'])
+        if not m:
+            continue
+        d = m.groupdict()
+        events.append({
+            'time': r['time'],
+            'target': 'router' if d['prefix'] == SEC_PREFIX_IN else 'rede',
+            'proto': _PROTO_NAMES.get(d['proto'], d['proto'].upper()),
+            'flags': d['flags'] or '',
+            'src': d['src'], 'sport': d['sport'] or '',
+            'dst': d['dst'], 'dport': d['dport'] or '',
+            'service': port_label(d['dport']),
+        })
+    by_ip, by_port = {}, {}
+    for e in events:
+        s = by_ip.setdefault(e['src'], {'ip': e['src'], 'count': 0, 'ports': set(),
+                                        'first': e['time'], 'last': e['time']})
+        s['count'] += 1
+        s['last'] = e['time']
+        if e['dport']:
+            s['ports'].add(int(e['dport']))
+        key = (e['proto'], e['dport'])
+        p = by_port.setdefault(key, {'proto': e['proto'], 'port': e['dport'],
+                                     'service': e['service'], 'count': 0, 'ips': set()})
+        p['count'] += 1
+        p['ips'].add(e['src'])
+    ips = sorted(by_ip.values(), key=lambda x: -x['count'])
+    for s in ips:
+        s['ports'] = sorted(s['ports'])
+    ports = sorted(by_port.values(), key=lambda x: -x['count'])
+    for p in ports:
+        p['ips'] = len(p['ips'])
+    return {'events': list(reversed(events)), 'by_ip': ips, 'by_port': ports,
+            'first': events[0]['time'] if events else '',
+            'last': events[-1]['time'] if events else ''}
+
+
+def get_incoming_connections(run, wan_ip):
+    """Ligações abertas agora que começaram do lado da internet: redirecionamentos
+    de portas (dstnat) e ligações ao próprio router (ex.: clientes WireGuard)."""
+    where = 'where dstnat=yes'
+    if wan_ip:
+        where += f' or dst-address={wan_ip}'
+    rows = _rows(run, '/ip firewall connection',
+                 ['protocol', 'src-address', 'src-port', 'dst-address', 'dst-port',
+                  'reply-src-address', 'reply-src-port', 'dstnat', 'tcp-state',
+                  'orig-bytes', 'repl-bytes'], where)
+    out = []
+    for r in rows:
+        try:
+            if not ipaddress.ip_address(r['src-address']).is_global:
+                continue
+        except ValueError:
+            continue
+        dport = r['dst-port']
+        to = r['reply-src-address'] if _bool(r['dstnat']) else 'router'
+        out.append({'proto': r['protocol'].upper(), 'src': r['src-address'],
+                    'dport': dport, 'service': port_label(dport), 'to': to,
+                    'state': r['tcp-state'], 'bytes': _int(r['orig-bytes']) + _int(r['repl-bytes'])})
+    return sorted(out, key=lambda x: -x['bytes'])
+
+
+def _int(v):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return 0
+
+
+def get_exposure(run):
+    """O que está aberto à internet e quem entrou no router."""
+    services = _rows(run, '/ip service', ['name', 'port', 'address', 'disabled', 'dynamic'])
+    svc = []
+    for s in services:
+        if _bool(s['disabled']) or _bool(s['dynamic']):
+            continue
+        svc.append({'name': s['name'], 'port': s['port'],
+                    'from': s['address'] or 'qualquer lado', 'open': not s['address']})
+    upnp_on = run(':put [/ip upnp get enabled]\n').strip() == 'true'
+    upnp = [r for r in list_port_forwards(run) if r['dynamic']]
+    forwards = [r for r in list_port_forwards(run) if not r['dynamic'] and not r['disabled']]
+    users = _rows(run, '/user', ['name', 'group', 'address', 'last-logged-in'])
+    logins = []
+    for r in _rows(run, '/log', ['time', 'message'],
+                   'where message~"logged in|login failure"'):
+        m = re.search(r'user (\S+) (?:logged in )?from (\S+) via (\S+)', r['message'])
+        logins.append({'time': r['time'], 'ok': 'failure' not in r['message'],
+                       'user': m.group(1) if m else '', 'ip': m.group(2) if m else '',
+                       'via': m.group(3) if m else '', 'message': r['message']})
+    return {'services': svc, 'upnp_on': upnp_on, 'upnp': upnp, 'forwards': forwards,
+            'users': users, 'logins': list(reversed(logins))[:30]}
+
+
+def list_banned(run):
+    return _rows(run, '/ip firewall address-list', ['address', 'comment', 'creation-time'],
+                 f'where list={BAN_LIST}')
+
+
+def ban_ip(run, ip, note=''):
+    ip = check_public_ip(ip)
+    note = check_text(note, 'Nota') if note else ''
+    if not _count(run, '/ip firewall raw', f'comment="{BAN_RULE}"'):
+        write(run, f'/ip firewall raw add chain=prerouting action=drop in-interface-list=WAN '
+                   f'src-address-list={BAN_LIST} comment="{BAN_RULE}"')
+    if _count(run, '/ip firewall address-list', f'list={BAN_LIST} and address={ip}'):
+        return ip
+    write(run, f'/ip firewall address-list add list={BAN_LIST} address={ip} '
+               f'comment="{ros_str(note or "bloqueado no painel")}"')
+    write(run, f'/ip firewall connection remove [find where src-address={ip}]')
+    return ip
+
+
+def unban_ip(run, ip):
+    ip = check_public_ip(ip)
+    write(run, f'/ip firewall address-list remove [find where list={BAN_LIST} and address={ip}]')
+    return ip

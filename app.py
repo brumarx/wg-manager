@@ -1601,7 +1601,7 @@ def backups_export_delete(name):
 # ---------------------------------------------------------------------------
 
 MK_TABS = [('sistema', 'Sistema'), ('rede', 'Rede e DHCP'), ('portas', 'Portas'),
-           ('firewall', 'Firewall'), ('controlo', 'Controlo')]
+           ('firewall', 'Firewall'), ('controlo', 'Controlo'), ('seguranca', 'Segurança')]
 PRE_BACKUP_INTERVAL = 600  # no máximo um backup "antes de alteração" a cada 10 min
 _last_pre_backup = 0.0
 
@@ -1747,6 +1747,19 @@ def _mk_action(action, f):
         on = f.get('enable') == '1'
         mkcfg.set_filter_enabled(run, f.get('rule_id'), on)
         return ('Regra ativada.' if on else 'Regra desativada.'), f.get('rule_id')
+    if action == 'sec_log_on':
+        mkcfg.enable_security_logging(run)
+        return ('Registo de tentativas ligado. A partir de agora, o que vier da internet e for '
+                'bloqueado aparece aqui.'), ''
+    if action == 'sec_log_off':
+        mkcfg.disable_security_logging(run)
+        return 'Registo de tentativas desligado (o bloqueio continua igual).', ''
+    if action == 'ban':
+        ip = mkcfg.ban_ip(run, f.get('ip'), f.get('note', ''))
+        return f'O IP {ip} fica bloqueado: o router passa a ignorar tudo o que venha dele.', ip
+    if action == 'unban':
+        ip = mkcfg.unban_ip(run, f.get('ip'))
+        return f'O IP {ip} foi desbloqueado.', ip
     if action == 'block':
         lease = mkcfg.block_device(run, f.get('lease_id'))
         return f'Internet cortada a {f.get("label") or lease["address"]}.', f'{lease["mac-address"]} {lease["address"]}'
@@ -1762,6 +1775,24 @@ def _mk_action(action, f):
         lease = mkcfg.clear_schedule(run, f.get('lease_id'))
         return 'Horário removido.', f'{lease["mac-address"]}'
     raise mkcfg.RouterError('Ação desconhecida.')
+
+
+def _peer_names_by_endpoint():
+    """IP público -> nomes dos peers WireGuard ligados a partir dele (para as
+    ligações da página Segurança dizerem quem são)."""
+    try:
+        out = mikrotik_run(':foreach i in=[/interface wireguard peers find where current-endpoint-address!=""] do={'
+                           ':put ([/interface wireguard peers get $i current-endpoint-address] . "|" . '
+                           '[/interface wireguard peers get $i comment] . "|" . '
+                           '[/interface wireguard peers get $i name])}\n')
+    except Exception:
+        return {}
+    names = {}
+    for line in out.splitlines():
+        parts = line.strip().split('|')
+        if len(parts) == 3 and parts[0]:
+            names.setdefault(parts[0], []).append(parts[1] or parts[2])
+    return {ip: ', '.join(sorted(set(n))) for ip, n in names.items()}
 
 
 @app.route('/mikrotik')
@@ -1791,6 +1822,15 @@ def mikrotik_page():
             data['control'] = mkcfg.get_control(run)
             data['days'] = mkcfg.DAYS
             data['day_names'] = mkcfg.DAY_NAMES
+        elif tab == 'seguranca':
+            wan = mkcfg.get_wan(run)
+            data['wan'] = wan
+            data['sec'] = mkcfg.get_security_logging(run)
+            data['events'] = mkcfg.get_security_events(run)
+            data['incoming'] = mkcfg.get_incoming_connections(run, wan['address'])
+            data['exposure'] = mkcfg.get_exposure(run)
+            data['banned'] = mkcfg.list_banned(run)
+            data['peer_names'] = _peer_names_by_endpoint()
     except Exception as exc:
         error = f'Não consegui ler a configuração do MikroTik: {exc}'
     return render_template('mikrotik.html', tab=tab, tabs=MK_TABS, error=error,
