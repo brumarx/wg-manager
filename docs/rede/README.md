@@ -23,9 +23,9 @@ Fica ligado até haver um ponto de acesso no 1.º andar ligado à `ether5`.
 |---|---|---|---|---|
 | Asus RT-AC68U | 3.º andar | canal 1, 20 MHz | canal 36, 80 MHz | modo AP, WPS desligado |
 | TP-Link RE315 | exterior | canal 6, 20 MHz | canal 100, 80 MHz | modo AP |
-| TP-Link TL-WA850RE (OpenWrt 18.06) | quarto | canal 11, 20 MHz | não tem | WPA2-AES; sem firmware mais recente |
+| TP-Link TL-WA850RE (OpenWrt 18.06) | quarto | canal 6, 20 MHz | não tem | WPA2-AES; sem firmware mais recente |
 | Archer C6 | casa da avó | canal 11, 20 MHz | canal 44, 80 MHz | rede com nome próprio; WPS desligado |
-| Box do operador | 1.º andar | automático, 20 MHz | automático | WPA2-AES |
+| Box do operador | 1.º andar | canal 1, 20 MHz | automático | WPA2-AES |
 
 Todos os pontos de acesso usam WPA2-PSK com AES.
 
@@ -47,3 +47,14 @@ O BusyBox desta câmara é antigo e usa `timeout -t N`.
 
 `rj-restaurar.rsc` repõe o túnel WireGuard para Portugal depois de um reset.
 Antes de o usar, troca `<IP_PUBLICO_PT>` pelo IP público de casa.
+
+## Como escolher canais (feito a 2026-12-08)
+
+Os canais escolhem-se a partir de pesquisas de redes vizinhas feitas pelos próprios aparelhos:
+- OpenWrt: `iw dev wlan0 scan`;
+- TP-Link: instrução `wlan scan 2g`, depois `wlan scanStatus 2g` e leitura do bloco 34.
+
+No 2,4 GHz usam-se só os canais 1, 6 e 11, com 20 MHz. Aparelhos que se ouvem uns aos outros ficam em canais diferentes.
+
+O Asus ficou encravado (745 processos presos à espera da flash). Nem o `reboot` nem o `reboot -f` o reiniciaram.
+Reiniciou com `echo 1 > /proc/sys/kernel/sysrq; echo b > /proc/sysrq-trigger` por SSH.
