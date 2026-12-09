@@ -37,6 +37,7 @@ A correção corre na própria câmara: `/etc/jffs2/custom.sh` (cópia em
 
 - arranca a interface web e o servidor RTSP, e acerta a hora por NTP;
 - testa o RTSP a cada 30 s: à 2.ª falha reinicia o `rtsp`, à 4.ª reinicia a câmara;
+- testa a rede a cada 30 s (ping ao router): com 4 falhas seguidas (~2 min) reinicia a câmara, se ela estiver ligada há mais de 5 min;
 - reinicia a câmara uma vez por dia.
 
 Para enviar um ficheiro novo para a câmara:
@@ -61,3 +62,9 @@ Reiniciou com `echo 1 > /proc/sys/kernel/sysrq; echo b > /proc/sysrq-trigger` po
 
 Firmware do Asus atualizado de 386_51720 para 386_51733 a 2026-12-08, pelo atualizador do próprio router (`/usr/sbin/webs_upgrade.sh` por SSH).
 Este atualizador descarrega o ficheiro da ASUS e confirma a assinatura antes de gravar.
+
+## DNS e bloqueio de anúncios no MikroTik
+
+- `/ip dns adlist` com a lista StevenBlack; os domínios do AdSense passam por entradas `/ip dns static` do tipo FWD (comentário "Permitir AdSense").
+- Os pedidos DNS (porta 53, UDP e TCP) que entram pela `bridge` são redirecionados para o router (regras NAT "Forcar DNS do MikroTik"). A Wi-Fi da box (192.168.100.x) fica de fora de propósito.
+- O bloqueio da porta 853 (DNS-over-TLS/QUIC, regras "Bloquear DNS-over-...") foi **desativado a 2026-12-09**. Os telemóveis com "DNS privado" do Android definido para um servidor ficavam sem internet nas redes Wi-Fi do MikroTik. Não voltar a ativar. Esses aparelhos escapam ao bloqueio de anúncios; foi aceite assim.
