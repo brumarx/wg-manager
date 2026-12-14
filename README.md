@@ -126,6 +126,51 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now wg-manager
 ```
 
+## Box Android TV sempre ligada a casa (viagens)
+
+Uma box Android TV (testado numa X96Q, Android 10) pode ficar com a VPN
+**sempre ligada**: em viagem, tudo passa por casa (apps de TV da operadora,
+Plex, etc. funcionam como se estivesse na rede local).
+
+1. **Criar o peer no painel** — um utilizador novo por aparelho (nunca
+   reutilizar a chave de outro: dois peers com a mesma chave desligam-se um
+   ao outro), com **túnel total**. Descarregar o `.conf`.
+2. **Ajustar o DNS do `.conf`** se for preciso — o painel põe `1.1.1.1` por
+   omissão. Algumas apps IPTV de operadora (ex.: amigo tv/Vodafone) só
+   encontram a cache da operadora com DNS que envia ECS, como o da Google:
+   `DNS = 8.8.8.8, 8.8.4.4`.
+3. **Instalar o WireGuard oficial** — `https://download.wireguard.com/android-client/`
+   (confirmar o certificado: `O=WireGuard LLC`, SHA-256 `84a13fa2…4127`) e
+   `adb install com.wireguard.android-*.apk`.
+4. **Importar o túnel** — na app (botão `+` → importar ficheiro), ou, se a
+   box tiver root, sem mexer no comando:
+   ```bash
+   adb root
+   adb push casa.conf /data/local/tmp/
+   adb shell '
+     am force-stop com.wireguard.android
+     D=/data/data/com.wireguard.android/files; U=$(stat -c %u /data/data/com.wireguard.android)
+     mkdir -p $D && mv /data/local/tmp/casa.conf $D/ && chown -R $U:$U $D
+     chmod 771 $D; chmod 600 $D/casa.conf; restorecon -R $D'
+   ```
+   (o nome do ficheiro é o nome do túnel: até 15 caracteres, sem espaços).
+   Apaga o `.conf` do teu PC depois — tem a chave privada.
+5. **Autorizar a VPN sem diálogo**: `adb shell appops set com.wireguard.android ACTIVATE_VPN allow`
+6. **VPN sempre ativa** (Android "Always-on VPN"):
+   ```bash
+   adb shell settings put secure always_on_vpn_app com.wireguard.android
+   adb shell settings put secure always_on_vpn_lockdown 0
+   ```
+   `lockdown 0` = se o túnel falhar, a box continua com internet normal
+   (com `1` fica sem internet até a VPN ligar — chato em hotéis que bloqueiam VPN).
+7. **Ligar o túnel uma vez na app e deixá-lo ligado.** No arranque, o
+   WireGuard repõe os túneis que *estavam ligados* quando a box foi
+   desligada — se o desligares à mão, fica desligado após reiniciar.
+
+Verificar depois de reiniciar: `adb shell ip addr show tun0` deve mostrar o IP
+do túnel e o peer deve aparecer **online** no painel. Em casa também funciona
+(o tráfego dá a volta pelo router).
+
 ## Variáveis de ambiente
 
 | Variável | Obrigatória | Descrição |
